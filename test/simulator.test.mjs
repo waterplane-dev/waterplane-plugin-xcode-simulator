@@ -1,0 +1,234 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+  bootedSeconds, deviceUsers, failure, formatRunning, isUdid, listBooted, loadPick, makeRun, parseBooted, parseEtime, parsePs,
+  pickUdid, readTile, resolveXcrun, RunFailed, runtimeName, savePick, shutdownShown, USERS_MAX,
+} from "../simulator.mjs";
+
+const PHONE = "E9E71011-1D86-4E5E-AB59-FA01C0C4E4A8";
+const WATCH = "0ADA406A-A437-420C-B7D5-BEC666E75CBC";
+const IPAD = "92136F6E-4273-4A2C-869B-3106933FB157";
+
+/** Shaped like real `xcrun simctl list devices booted -j` (Xcode 27). */
+const listing = (...devs) => JSON.stringify({
+  devices: {
+    "com.apple.CoreSimulator.SimRuntime.watchOS-27-0": devs.filter((d) => d.os === "watch").map(({ os, ...d }) => d),
+    "com.apple.CoreSimulator.SimRuntime.iOS-27-0": devs.filter((d) => d.os !== "watch").map(({ os, ...d }) => d),
+  },
+});
+const phone = { os: "ios", udid: PHONE, name: "iPhone 18 Pro", state: "Booted", deviceTypeIdentifier: "com.apple.CoreSimulator.SimDeviceType.iPhone-18-Pro" };
+const watch = { os: "watch", udid: WATCH, name: "Apple Watch Series 12 (46mm)", state: "Booted", deviceTypeIdentifier: "com.apple.CoreSimulator.SimDeviceType.Apple-Watch-Series-12-46mm" };
+const ipad = { os: "ios", udid: IPAD, name: "iPad Pro 13-inch (M5)", state: "Booted", deviceTypeIdentifier: "com.apple.CoreSimulator.SimDeviceType.iPad-Pro-13-inch-M5" };
+
+test("runtime names: iOS, iPadOS on an iPad, watchOS; null for a key of another shape", () => {
+  assert.equal(runtimeName("com.apple.CoreSimulator.SimRuntime.iOS-27-0"), "iOS 27.0");
+  assert.equal(runtimeName("com.apple.CoreSimulator.SimRuntime.iOS-26-2", "com.apple.CoreSimulator.SimDeviceType.iPad-Air-11-inch-M4"), "iPadOS 26.2");
+  assert.equal(runtimeName("com.apple.CoreSimulator.SimRuntime.watchOS-27-0"), "watchOS 27.0");
+  assert.equal(runtimeName("junk"), null);
+});
+
+test("the booted listing: only Booted rows with a UDID; null for text that is not the listing", () => {
+  const text = listing(phone, watch, { ...ipad, state: "Shutdown" }, { os: "ios", name: "no id", state: "Booted" });
+  assert.deepEqual(parseBooted(text), [
+    { udid: WATCH, name: "Apple Watch Series 12 (46mm)", runtime: "watchOS 27.0" },
+    { udid: PHONE, name: "iPhone 18 Pro", runtime: "iOS 27.0" },
+  ]);
+  assert.deepEqual(parseBooted(listing()), []);
+  assert.equal(parseBooted("xcrun: error"), null);
+  assert.equal(parseBooted("{}"), null);
+  assert.ok(isUdid(PHONE));
+  assert.ok(!isUdid("booted"));
+  assert.ok(!isUdid(PHONE.toLowerCase()));
+});
+
+test("xcrun: the setting only when it exists, else /usr/bin/xcrun", () => {
+  assert.equal(resolveXcrun("", (p) => p === "/usr/bin/xcrun"), "/usr/bin/xcrun");
+  assert.equal(resolveXcrun("/opt/x/xcrun", () => false), null);
+  assert.equal(resolveXcrun(" /opt/x/xcrun ", () => true), "/opt/x/xcrun");
+  assert.equal(resolveXcrun("", () => false), null);
+});
+
+const DEV = (u) => `/Users/me/Library/Developer/CoreSimulator/Devices/${u}`;
+const PS_ROWS = [
+  { pid: 500, ppid: 1, etime: "01:02:03", cmd: `launchd_sim ${DEV(PHONE)}/data/var/run/launchd_bootstrap.plist`, exe: "/Library/Developer/CoreSimulator/Volumes/iOS_27A/RuntimeRoot/sbin/launchd_sim" },
+  { pid: 501, ppid: 500, etime: "01:02:00", cmd: `${DEV(PHONE)}/data/Containers/Bundle/Application/X/Demo.app/Demo` },
+  { pid: 600, ppid: 1, etime: "05:00", cmd: `launchd_sim ${DEV(WATCH)}/data/var/run/launchd_bootstrap.plist`, exe: "launchd_sim" },
+  { pid: 700, ppid: 90, etime: "00:30", cmd: `/Applications/Xcode.app/Contents/Developer/usr/bin/xcodebuild test -scheme App -destination id=${PHONE}` },
+  { pid: 701, ppid: 90, etime: "00:30", cmd: "/Applications/Xcode.app/Contents/Developer/usr/bin/xcodebuild test -scheme App -destination platform=iOS Simulator,name=iPhone 18 Pro,OS=27.0" },
+  { pid: 702, ppid: 90, etime: "00:30", cmd: "xcrun simctl launch booted com.example.app" },
+  { pid: 703, ppid: 90, etime: "00:30", cmd: "xcrun simctl list devices" },
+  { pid: 704, ppid: 4242, etime: "00:01", cmd: `xcrun simctl io ${PHONE} screenshot /tmp/x.png` },
+  { pid: 705, ppid: 90, etime: "00:30", cmd: `flutter run -d ${WATCH}` },
+  { pid: 706, ppid: 90, etime: "00:30", cmd: "xcodebuild test -destination platform=iOS Simulator,name=iPhone 18 Pro Max" },
+];
+
+test("booted for: the one launchd_sim with the UDID, never a guess", () => {
+  assert.equal(bootedSeconds(PS_ROWS, PHONE), 3723);
+  assert.equal(bootedSeconds(PS_ROWS, WATCH), 300);
+  assert.equal(bootedSeconds(PS_ROWS, IPAD), null);
+  assert.equal(bootedSeconds([...PS_ROWS, PS_ROWS[0]], PHONE), null);
+  assert.equal(formatRunning(3723), "Running for 1 h 2 min");
+  assert.equal(parseEtime("2-00:00:01"), 2 * 86400 + 1);
+  assert.deepEqual(parsePs("  12   1 01:02 /bin/x -y\njunk"), [{ pid: 12, ppid: 1, etime: "01:02", cmd: "/bin/x -y" }]);
+});
+
+test("users: the UDID named, a unique name in a destination, `booted` only when it is the only one; never the simulator's own processes or this plugin's calls", () => {
+  const pids = (o) => deviceUsers(PS_ROWS, { udid: PHONE, name: "iPhone 18 Pro", ownPid: 4242, ...o }).map((u) => u.pid);
+  assert.deepEqual(pids({ unique: true, single: true }), [700, 701, 702]);
+  assert.deepEqual(pids({ unique: false, single: false }), [700]);
+  assert.deepEqual(deviceUsers(PS_ROWS, { udid: WATCH, name: "Apple Watch Series 12 (46mm)", unique: true, single: false, ownPid: 4242 }).map((u) => u.pid), [705]);
+  assert.deepEqual(deviceUsers(PS_ROWS, { udid: null }), []);
+  const many = Array.from({ length: 40 }, (_, i) => ({ pid: 1000 + i, ppid: 9, etime: "1:00", cmd: `xcodebuild -destination id=${PHONE}` }));
+  assert.equal(deviceUsers(many, { udid: PHONE }).length, USERS_MAX);
+});
+
+test("pick: tile pick while booted, else the setting, else the first; the button wants exactly one", () => {
+  const udids = [PHONE, WATCH];
+  assert.equal(pickUdid({ udids, picked: WATCH }), WATCH);
+  assert.equal(pickUdid({ udids, picked: IPAD, wanted: "" }), PHONE);
+  assert.equal(pickUdid({ udids, wanted: IPAD }), null);
+  assert.equal(pickUdid({ udids, onlyOne: true }), null);
+  assert.equal(pickUdid({ udids: [WATCH], onlyOne: true }), WATCH);
+  const dir = mkdtempSync(join(tmpdir(), "xs-pick-"));
+  try {
+    savePick(dir, WATCH);
+    assert.equal(loadPick(dir), WATCH);
+    savePick(dir, null);
+    assert.equal(loadPick(dir), null);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+const PNG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3]);
+const JPG = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 9]);
+
+/** A fake run: answers by the command, and records every call. `shots` writes nothing on disk: readFile is faked too. */
+function fake({ list = listing(phone), ps = "", shot = true, sips = true, shutdown = "" } = {}) {
+  const calls = [];
+  const files = new Map();
+  const run = async (file, args) => {
+    calls.push([file, ...args]);
+    if (file === "ps") return args[1].includes("command") ? ps : "";
+    if (file === "sips") { if (!sips) return new RunFailed("exited with 1"); files.set(args.at(-1), JPG); return ""; }
+    if (args[1] === "list") return list;
+    if (args[1] === "io") { if (shot !== true) return shot; files.set(args.at(-1), PNG); return ""; }
+    if (args[1] === "shutdown") return shutdown;
+    return new RunFailed("unexpected");
+  };
+  const readFile = (p) => { if (!files.has(p)) throw new Error("ENOENT"); return files.get(p); };
+  return { run, readFile, calls, exists: (p) => p === "/usr/bin/xcrun", platform: "darwin" };
+}
+
+test("a reading of one booted iPhone: its name and runtime, a JPEG of its own screenshot, and no picture file left behind", async () => {
+  const f = fake({ ps: `  500     1 01:02:03 launchd_sim ${DEV(PHONE)}/data/var/run/launchd_bootstrap.plist` });
+  const dataDir = mkdtempSync(join(tmpdir(), "xs-read-"));
+  try {
+    const r = await readTile({ ...f, dataDir, now: 7 });
+    assert.deepEqual(r.reading.lines, [{ text: "iPhone 18 Pro · iOS 27.0" }, { text: "Running for 1 h 2 min" }]);
+    assert.equal(r.reading.frame.mime, "image/jpeg");
+    assert.deepEqual(Buffer.from(r.reading.frame.bytes), JPG);
+    assert.equal(r.reading.frame.capturedAt, 7);
+    assert.equal(r.reading.choices, undefined);
+    assert.deepEqual(r.shown, { udid: PHONE, name: "iPhone 18 Pro" });
+    assert.deepEqual(readdirSync(dataDir), [], "the per-reading folder is removed");
+    const io = f.calls.find((c) => c[2] === "io");
+    assert.deepEqual(io.slice(0, 6), ["/usr/bin/xcrun", "simctl", "io", PHONE, "screenshot", "--type=png"]);
+    // Only reads: never boots, never opens Simulator.app, never the desktop screen.
+    for (const c of f.calls) {
+      assert.ok(!c.includes("boot") && !c.includes("shutdown") && !c.includes("open") && c[0] !== "screencapture", c.join(" "));
+    }
+  } finally { rmSync(dataDir, { recursive: true, force: true }); }
+});
+
+test("iPhone + Watch booted: a chip each, the pick wins, the head is the runtime alone", async () => {
+  const f = fake({ list: listing(phone, watch) });
+  const dataDir = mkdtempSync(join(tmpdir(), "xs-read-"));
+  try {
+    const r = await readTile({ ...f, dataDir, picked: PHONE });
+    assert.deepEqual(r.reading.choices, [{ id: WATCH, label: "Apple Watch Series 12 (46mm)" }, { id: PHONE, label: "iPhone 18 Pro" }]);
+    assert.equal(r.reading.chosen, PHONE);
+    assert.deepEqual(r.reading.lines, [{ text: "iOS 27.0" }]);
+    const r2 = await readTile({ ...f, dataDir, picked: IPAD });
+    assert.equal(r2.pickGone, true);
+    assert.equal(r2.reading.chosen, WATCH);
+  } finally { rmSync(dataDir, { recursive: true, force: true }); }
+});
+
+test("two booted with one name say their runtime on the chip", async () => {
+  const old = JSON.stringify({ devices: {
+    "com.apple.CoreSimulator.SimRuntime.iOS-26-2": [{ udid: IPAD, name: "iPhone 18 Pro", state: "Booted" }],
+    "com.apple.CoreSimulator.SimRuntime.iOS-27-0": [{ udid: PHONE, name: "iPhone 18 Pro", state: "Booted" }],
+  } });
+  const f = fake({ list: old });
+  const dataDir = mkdtempSync(join(tmpdir(), "xs-read-"));
+  try {
+    const r = await readTile({ ...f, dataDir });
+    assert.deepEqual(r.reading.choices.map((c) => c.label), ["iPhone 18 Pro · iOS 26.2", "iPhone 18 Pro · iOS 27.0"]);
+  } finally { rmSync(dataDir, { recursive: true, force: true }); }
+});
+
+test("nothing booted, simctl failing, no xcrun, not a Mac: a sentence each, and a failure is a warning that keeps the pick", async () => {
+  const none = await readTile({ ...fake({ list: listing() }), dataDir: "/nonexistent" });
+  assert.equal(none.reading.note, "No Xcode simulator is booted.");
+  assert.equal(none.status.tone, "ok");
+  assert.equal(none.shown, null);
+  const deaf = await readTile({ ...fake({ list: new RunFailed("timed out after 4 s") }), picked: PHONE });
+  assert.equal(deaf.reading.note, "simctl did not answer (timed out after 4 s).");
+  assert.equal(deaf.status.tone, "warn");
+  assert.equal(deaf.pickGone, false);
+  const nox = await readTile({ ...fake(), exists: () => false });
+  assert.match(nox.reading.note, /^xcrun not found/);
+  const linux = await readTile({ ...fake(), platform: "linux" });
+  assert.equal(linux.reading.note, "Xcode simulators run only on a Mac.");
+});
+
+test("a failed screenshot says why; without sips the PNG passes through", async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), "xs-read-"));
+  try {
+    const bad = await readTile({ ...fake({ shot: new RunFailed("exited with 164: Invalid device") }), dataDir });
+    assert.equal(bad.reading.frame, null);
+    assert.equal(bad.reading.note, "The simulator's screen could not be read (simctl: exited with 164: Invalid device).");
+    assert.equal(bad.status.tone, "warn");
+    const raw = await readTile({ ...fake({ sips: false }), dataDir });
+    assert.equal(raw.reading.frame.mime, "image/png");
+    assert.deepEqual(readdirSync(dataDir), []);
+  } finally { rmSync(dataDir, { recursive: true, force: true }); }
+});
+
+test("shutdown: the one shown, by UDID; refuses without a reading of one, or with several and none picked", async () => {
+  let f = fake({ list: listing(phone, watch) });
+  let r = await shutdownShown({ ...f, shown: { udid: PHONE, name: "iPhone 18 Pro" } });
+  assert.deepEqual(r, { ok: true, message: "Shut down iPhone 18 Pro · iOS 27.0." });
+  assert.deepEqual(f.calls.at(-1), ["/usr/bin/xcrun", "simctl", "shutdown", PHONE]);
+
+  f = fake({ list: listing(watch) });
+  r = await shutdownShown({ ...f, shown: { udid: PHONE, name: "iPhone 18 Pro" } });
+  assert.equal(r.message, "iPhone 18 Pro is no longer booted. Nothing was shut down.");
+  assert.ok(!f.calls.some((c) => c.includes("shutdown")));
+
+  f = fake({ list: listing(phone, watch) });
+  r = await shutdownShown({ ...f, shown: null });
+  assert.equal(r.ok, false);
+  r = await shutdownShown({ ...f });
+  assert.match(r.message, /^2 simulators are booted and none is picked/);
+  r = await shutdownShown({ ...f, picked: WATCH });
+  assert.equal(r.message, "Shut down Apple Watch Series 12 (46mm) · watchOS 27.0.");
+  assert.equal(f.calls.filter((c) => c.includes("shutdown")).length, 1);
+
+  r = await shutdownShown({ ...fake({ list: listing() }), shown: { udid: PHONE, name: "x" } });
+  assert.equal(r.message, "No Xcode simulator is booted, so there is nothing to shut down.");
+  r = await shutdownShown({ ...fake({ list: new RunFailed("timed out after 4 s") }) });
+  assert.equal(r.message, "simctl did not answer (timed out after 4 s). Nothing was shut down.");
+  r = await shutdownShown({ ...fake({ shutdown: new RunFailed("exited with 149: Unable to shutdown") }), shown: { udid: PHONE, name: "iPhone 18 Pro" } });
+  assert.equal(r.ok, false);
+  assert.match(r.message, /did not shut down \(simctl: exited with 149/);
+});
+
+test("run: a missing program is a reason, never a throw", async () => {
+  const said = await makeRun()("/nonexistent/xcrun", []);
+  assert.equal(failure(said), "could not be started");
+  const l = await listBooted({ run: async () => "not json", exists: () => true, platform: "darwin" });
+  assert.match(l.failed, /not the expected list/);
+});

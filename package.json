@@ -1,0 +1,15 @@
+{
+  "name": "waterplane-plugin-xcode-simulator",
+  "version": "1.0.0",
+  "description": "Xcode simulator tile — shows a booted iOS, iPadOS or watchOS simulator's screen on a repo's card in waterplane, with one button: shut down. A waterplane plugin (see README.md).",
+  "type": "module",
+  "private": true,
+  "main": "host.mjs",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "test": "node --test"
+  },
+  "license": "UNLICENSED"
+}

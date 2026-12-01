@@ -1,0 +1,42 @@
+{
+  "id": "xcode-simulator",
+  "name": "Xcode simulator",
+  "version": "1.0.0",
+  "apiVersion": "2.13",
+  "description": "A picture tile on a repo's card on Home, switched on per repo, showing a booted iPhone, iPad or Apple Watch simulator's screen, read through xcrun simctl (its own screenshot of that one simulator), with its name, runtime, how long it has been booted and which session uses it. It never sends input and never boots a simulator; one button: shut down the simulator shown. When several are booted, a row on the tile picks which one it shows.",
+  "summary": "Shows a booted Xcode simulator's screen as a tile on a repo's card, with a shut-down button.",
+  "places": [
+    "Repo card on Home: a tile with the simulator screen and a few facts",
+    "The tile, when several simulators are booted: tap one to show it",
+    "The enlarged picture and Settings: one button, shut down this simulator",
+    "Repo ⋯ › set up this repo › Simulators: show it on that repo's card",
+    "Settings: the xcrun program and which simulator to show"
+  ],
+  "settings": [
+    {
+      "kind": "text",
+      "key": "xcrun",
+      "label": "xcrun program",
+      "note": "Optional. The full path of xcrun. Empty = /usr/bin/xcrun, which uses the Xcode chosen with xcode-select.",
+      "default": "",
+      "placeholder": "/usr/bin/xcrun"
+    },
+    {
+      "kind": "text",
+      "key": "udid",
+      "label": "Simulator",
+      "note": "Optional. A simulator's UDID (xcrun simctl list devices). Empty = the first booted one. One picked on the tile wins while it is booted.",
+      "default": "",
+      "placeholder": "E9E71011-1D86-4E5E-AB59-FA01C0C4E4A8"
+    }
+  ],
+  "actions": [
+    {
+      "id": "shutdown",
+      "label": "Shut down this simulator",
+      "note": "Shuts down the simulator the tile shows (xcrun simctl shutdown). Unsaved app state is lost.",
+      "scope": "global",
+      "confirm": "Shut down the simulator shown? Unsaved app state is lost."
+    }
+  ]
+}

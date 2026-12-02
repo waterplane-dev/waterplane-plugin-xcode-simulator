@@ -21,4 +21,4 @@ Needs a Mac with Xcode (`xcrun simctl`). Nothing else.
 - The button (`shutdown`, global, also in the tile's `actions`) runs `xcrun simctl shutdown <udid>` on the simulator the last reading showed. UDIDs are never reused, so no further identity check is needed beyond "still booted". It is a person's tap only: `api.on("action")`, no `api.handle`, route, hook or `answers`, so an agent cannot reach it.
 - `apiVersion` stays 2.13 so a 2.13 host loads it; choices (2.14), users and the two-tap confirm (2.15) are ignored by older hosts.
 
-Install: add this directory to `~/.config/waterplane/plugin-paths.json`, then `npm run restart` in usmc. Test: `npm test`.
+Install: add this directory to `~/.config/waterplane/plugin-paths.json`, then restart waterplane (`npm run restart` in its checkout). Test: `npm test` (the manifest check needs a built waterplane checkout next to this one, or `WATERPLANE_REPO` pointing at it; without it that test skips).

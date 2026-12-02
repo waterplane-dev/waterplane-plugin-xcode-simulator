@@ -6,7 +6,7 @@
  * `api.on("action")`, never `api.handle`, a route or a hook, and no `answers` are declared — and the manifest
  * asks for two taps (`confirm`, API 2.15). Picking which simulator to show changes only what this plugin reads.
  *
- * @typedef {import("/Users/johannes/dev/usmc/packages/shared/dist/plugin.js").HostPluginApi} HostPluginApi
+ * @typedef {import("../usmc/packages/shared/dist/plugin.js").HostPluginApi} HostPluginApi
  */
 import { isUdid, loadPick, makeRun, readTile, savePick, shutdownShown } from "./simulator.mjs";
 

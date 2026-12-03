@@ -36,7 +36,8 @@
       "label": "Shut down this simulator",
       "note": "Shuts down the simulator the tile shows (xcrun simctl shutdown). Unsaved app state is lost.",
       "scope": "global",
-      "confirm": "Shut down the simulator shown? Unsaved app state is lost."
+      "confirm": "Shut down the simulator shown? Unsaved app state is lost.",
+      "icon": "power"
     }
   ]
 }

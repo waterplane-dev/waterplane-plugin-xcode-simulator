@@ -1,17 +1,30 @@
 /** Pure parsers and the reader for the Xcode simulator tile. No dependencies; `xcrun simctl` only. */
 import { execFile } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { basename, join } from "node:path";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { basename, join, posix } from "node:path";
 
 export const FRAME_MAX = 2_000_000;
-/** One simctl call's limit. A reading makes at most four calls in a row and must answer within core's 10 s. */
+/** One call's limit. */
 const EXEC_TIMEOUT_MS = 4000;
+/** A whole reading (up to five calls in a row: list, two ps, screenshot, sips) must answer within core's 10 s. */
+export const READ_BUDGET_MS = 8000;
+/** ps and sips by absolute path, never resolved through PATH (same on macOS; the plugin only runs there). */
+const PS = "/bin/ps";
+const SIPS = "/usr/bin/sips";
 const OUT_MAX = 12 * 1024 * 1024;
 
-/** xcrun: the Settings field when set, else the system's own. */
+/** Where an xcrun may live: the system's, Homebrew's, the command-line tools', an Xcode app's. */
+const XCRUN_DIRS = [/^\/usr\/bin$/, /^\/usr\/local\/bin$/, /^\/opt\/homebrew\/bin$/, /^\/Library\/Developer\/CommandLineTools\/usr\/bin$/, /^\/Applications\/[^/]+\.app\/Contents\/Developer\/usr\/bin$/];
+
+/** Whether `p` is an absolute path to a program called xcrun in one of those places. */
+export function isXcrunPath(p) {
+  return typeof p === "string" && posix.isAbsolute(p) && !p.split("/").includes("..") && posix.basename(p) === "xcrun" && XCRUN_DIRS.some((re) => re.test(posix.dirname(p)));
+}
+
+/** xcrun: the Settings field when it is a known xcrun that exists (else null: it is never run), else the system's own. */
 export function resolveXcrun(setting = "", exists = existsSync) {
   const s = String(setting ?? "").trim();
-  if (s) return exists(s) ? s : null;
+  if (s) return isXcrunPath(s) && exists(s) ? s : null;
   return exists("/usr/bin/xcrun") ? "/usr/bin/xcrun" : null;
 }
 
@@ -205,11 +218,29 @@ function reasonOf(err, stderr, timeoutMs) {
 
 /** Runs a program: resolves to its output, or a RunFailed saying why. Never rejects. */
 export function makeRun({ timeoutMs = EXEC_TIMEOUT_MS } = {}) {
-  return (file, args, { binary = false } = {}) => new Promise((resolve) => {
+  return (file, args, { binary = false, timeoutMs: limit = timeoutMs } = {}) => new Promise((resolve) => {
+    const timeoutMs = limit;
     execFile(file, args, { timeout: timeoutMs, maxBuffer: OUT_MAX, encoding: binary ? "buffer" : "utf8", windowsHide: true }, (err, stdout, stderr) => {
       resolve(err ? new RunFailed(reasonOf(err, stderr, timeoutMs)) : stdout);
     });
   });
+}
+
+/** `run` under one overall deadline: each call gets what is left (at most one call's limit), none once it is spent. */
+export function withDeadline(run, budgetMs = READ_BUDGET_MS, tick = Date.now) {
+  const end = tick() + budgetMs;
+  return (file, args, opts = {}) => {
+    const left = end - tick();
+    if (left <= 0) return Promise.resolve(new RunFailed("ran out of time"));
+    return run(file, args, { ...opts, timeoutMs: Math.min(EXEC_TIMEOUT_MS, left) });
+  };
+}
+
+/** Removes frame-* folders a crashed reading left in `dataDir`. Never throws. */
+export function sweepFrames(dataDir, { readdir = readdirSync, remove = rmSync } = {}) {
+  try {
+    for (const n of readdir(dataDir)) if (/^frame-/.test(n)) remove(join(dataDir, n), { recursive: true, force: true });
+  } catch { /* no folder yet, or not ours to read */ }
 }
 
 const NOT_MAC = "Xcode simulators run only on a Mac";
@@ -235,8 +266,8 @@ export async function listBooted({ settings = {}, run, exists = existsSync, plat
 
 /** The host's process table: rows of `parsePs`, each with its program path (`exe`). [] when ps fails. */
 export async function readPs(run) {
-  const programs = parsePrograms(answerOf(await run("ps", ["-axo", "pid=,comm="])));
-  return parsePs(answerOf(await run("ps", ["-axo", "pid=,ppid=,etime=,command="])))
+  const programs = parsePrograms(answerOf(await run(PS, ["-axo", "pid=,comm="])));
+  return parsePs(answerOf(await run(PS, ["-axo", "pid=,ppid=,etime=,command="])))
     .map((r) => (programs.has(r.pid) ? { ...r, exe: programs.get(r.pid) } : r));
 }
 
@@ -263,7 +294,7 @@ async function shoot({ xcrun, udid, dataDir, run, readFile, now }) {
     try { png = readFile(pngP); } catch { png = null; }
     if (why !== null || !isPng(png)) return { note: `The simulator's screen could not be read${because(why, "simctl: ")}.` };
     let bytes = null, mime = "image/jpeg";
-    if (failure(await run("sips", ["-Z", "800", "-s", "format", "jpeg", "-s", "formatOptions", "70", pngP, "--out", jpgP])) === null) {
+    if (failure(await run(SIPS, ["-Z", "800", "-s", "format", "jpeg", "-s", "formatOptions", "70", pngP, "--out", jpgP])) === null) {
       try { bytes = readFile(jpgP); } catch { bytes = null; }
     }
     if (!bytes && png.length <= FRAME_MAX) { bytes = png; mime = "image/png"; }
@@ -281,7 +312,8 @@ async function shoot({ xcrun, udid, dataDir, run, readFile, now }) {
  * it (forget it). `shown` is the simulator the reading shows ({ udid, name }), or null: what the shut-down
  * button acts on. Ordinary states (no Xcode, nothing booted) answer with a note, never throw. Never boots.
  */
-export async function readTile({ settings = {}, dataDir, picked = null, run = makeRun(), exists = existsSync, readFile = readFileSync, platform = process.platform, now = Date.now(), ownPid = process.pid } = {}) {
+export async function readTile({ settings = {}, dataDir, picked = null, run: plainRun = makeRun(), tick = Date.now, exists = existsSync, readFile = readFileSync, platform = process.platform, now = Date.now(), ownPid = process.pid } = {}) {
+  const run = withDeadline(plainRun, READ_BUDGET_MS, tick);
   const list = await listBooted({ settings, run, exists, platform });
   if (list.failed) {
     const note = /—/.test(list.failed) ? list.failed : `${list.failed}.`;

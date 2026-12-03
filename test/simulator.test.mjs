@@ -1,11 +1,11 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, writeFileSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   bootedSeconds, deviceUsers, failure, formatRunning, isUdid, listBooted, loadPick, makeRun, parseBooted, parseEtime, parsePs,
-  pickUdid, readTile, resolveXcrun, RunFailed, runtimeName, savePick, shutdownShown, USERS_MAX,
+  pickUdid, readTile, resolveXcrun, RunFailed, runtimeName, savePick, shutdownShown, sweepFrames, USERS_MAX,
 } from "../simulator.mjs";
 
 const PHONE = "E9E71011-1D86-4E5E-AB59-FA01C0C4E4A8";
@@ -46,8 +46,9 @@ test("the booted listing: only Booted rows with a UDID; null for text that is no
 
 test("xcrun: the setting only when it exists, else /usr/bin/xcrun", () => {
   assert.equal(resolveXcrun("", (p) => p === "/usr/bin/xcrun"), "/usr/bin/xcrun");
-  assert.equal(resolveXcrun("/opt/x/xcrun", () => false), null);
-  assert.equal(resolveXcrun(" /opt/x/xcrun ", () => true), "/opt/x/xcrun");
+  assert.equal(resolveXcrun("/opt/homebrew/bin/xcrun", () => false), null);
+  assert.equal(resolveXcrun(" /opt/homebrew/bin/xcrun ", () => true), "/opt/homebrew/bin/xcrun");
+  assert.equal(resolveXcrun("/Applications/Xcode-beta.app/Contents/Developer/usr/bin/xcrun", () => true), "/Applications/Xcode-beta.app/Contents/Developer/usr/bin/xcrun");
   assert.equal(resolveXcrun("", () => false), null);
 });
 
@@ -110,8 +111,8 @@ function fake({ list = listing(phone), ps = "", shot = true, sips = true, shutdo
   const files = new Map();
   const run = async (file, args) => {
     calls.push([file, ...args]);
-    if (file === "ps") return args[1].includes("command") ? ps : "";
-    if (file === "sips") { if (!sips) return new RunFailed("exited with 1"); files.set(args.at(-1), JPG); return ""; }
+    if (file === "/bin/ps") return args[1].includes("command") ? ps : "";
+    if (file === "/usr/bin/sips") { if (!sips) return new RunFailed("exited with 1"); files.set(args.at(-1), JPG); return ""; }
     if (args[1] === "list") return list;
     if (args[1] === "io") { if (shot !== true) return shot; files.set(args.at(-1), PNG); return ""; }
     if (args[1] === "shutdown") return shutdown;
@@ -231,4 +232,46 @@ test("run: a missing program is a reason, never a throw", async () => {
   assert.equal(failure(said), "could not be started");
   const l = await listBooted({ run: async () => "not json", exists: () => true, platform: "darwin" });
   assert.match(l.failed, /not the expected list/);
+});
+
+test("xcrun setting: only a program called xcrun in a known place is ever run", () => {
+  for (const bad of ["/tmp/evil/xcrun", "/usr/bin/sh", "xcrun", "/usr/bin/../../tmp/xcrun", "/opt/homebrew/bin/xcrun.sh", "/Applications/X.app/Contents/MacOS/xcrun"]) {
+    assert.equal(resolveXcrun(bad, () => true), null, bad);
+  }
+});
+
+test("ps and sips are run by absolute path, never through PATH", async () => {
+  const f = fake({ ps: "" });
+  const dataDir = mkdtempSync(join(tmpdir(), "xs-abs-"));
+  try {
+    await readTile({ settings: {}, dataDir, ...f });
+    const progs = f.calls.map((c) => c[0]);
+    assert.ok(progs.includes("/bin/ps") && progs.includes("/usr/bin/sips"));
+    assert.ok(!progs.includes("ps") && !progs.includes("sips"));
+  } finally { rmSync(dataDir, { recursive: true, force: true }); }
+});
+
+test("a reading has one overall deadline: each call gets what is left, none once it is spent", async () => {
+  let t = 0;
+  const limits = [];
+  const f = fake({ ps: "" });
+  const run = async (file, args, opts) => { limits.push(opts.timeoutMs); t += 3000; return f.run(file, args, opts); };
+  const dataDir = mkdtempSync(join(tmpdir(), "xs-dl-"));
+  try {
+    const r = await readTile({ settings: {}, dataDir, ...f, run, tick: () => t });
+    assert.deepEqual(limits, [4000, 4000, 2000]);
+    assert.ok(t <= 9000);
+    assert.ok(r.reading.note, "the screenshot step ran out of time and says so");
+  } finally { rmSync(dataDir, { recursive: true, force: true }); }
+});
+
+test("sweepFrames removes frame-* folders a crash left, and only those", () => {
+  const dir = mkdtempSync(join(tmpdir(), "xs-sweep-"));
+  try {
+    mkdirSync(join(dir, "frame-abc123")); writeFileSync(join(dir, "frame-abc123", "frame.png"), "x");
+    mkdirSync(join(dir, "keep")); writeFileSync(join(dir, "pick.json"), "{}");
+    sweepFrames(dir);
+    assert.deepEqual(readdirSync(dir).sort(), ["keep", "pick.json"]);
+    sweepFrames(join(dir, "missing"));
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });

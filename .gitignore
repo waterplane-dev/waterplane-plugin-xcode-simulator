@@ -4,3 +4,9 @@ node_modules/
 .claude/inbox
 .claude/outbox
 .outbox
+
+# waterplane/Claude plumbing written into a driven repo — not source
+.waterplane
+.waterplane-shared
+.claude/skills
+docs/requirements

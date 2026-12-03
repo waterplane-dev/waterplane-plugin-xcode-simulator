@@ -17,7 +17,7 @@
       "kind": "text",
       "key": "xcrun",
       "label": "xcrun program",
-      "note": "Optional. The full path of xcrun. Empty = /usr/bin/xcrun, which uses the Xcode chosen with xcode-select.",
+      "note": "Optional. The full path of an xcrun in /usr/bin, /usr/local/bin, /opt/homebrew/bin, the command-line tools or an Xcode app. Empty = /usr/bin/xcrun, which uses the Xcode chosen with xcode-select.",
       "default": "",
       "placeholder": "/usr/bin/xcrun"
     },

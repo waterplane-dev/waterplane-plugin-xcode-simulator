@@ -8,13 +8,15 @@
  *
  * @typedef {import("../usmc/packages/shared/dist/plugin.js").HostPluginApi} HostPluginApi
  */
-import { isUdid, loadPick, makeRun, readTile, savePick, shutdownShown } from "./simulator.mjs";
+import { isUdid, loadPick, makeRun, readTile, savePick, shutdownShown, sweepFrames } from "./simulator.mjs";
 
 /** @param {HostPluginApi} api @param {{run?: Function, exists?: Function, readFile?: Function, platform?: string}} [opts] test seams */
 export function activate(api, opts = {}) {
   const run = opts.run ?? makeRun();
   const deps = {};
   for (const k of ["exists", "readFile", "platform"]) if (opts[k]) deps[k] = opts[k];
+  // A host crash mid-reading leaves its own frame folder behind; nothing else reads them.
+  sweepFrames(api.dataDir);
   let lastStatus = "";
   // The simulator picked on the tile (plugin API 2.14 `choose`): in memory and in this plugin's own folder.
   let picked = loadPick(api.dataDir);

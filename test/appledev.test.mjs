@@ -10,10 +10,11 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { APP_DEADLINE_S, SHIM_TIMEOUT_MS, parseCompanionList, runViaApp, watchUdidFallback } from "../appledev/appledev.mjs";
-import { BUNDLE_ID, ENTITLEMENTS, codesignArgs, dirtyFiles, secInteractive } from "../appledev/build.mjs";
+import { BUNDLE_ID, ENTITLEMENTS, codesignArgs, compileArgs, dirtyFiles, plist, secInteractive } from "../appledev/build.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const src = join(here, "..", "appledev", "appledev.c");
+const rec = join(here, "..", "appledev", "record.m");
 const skip = process.platform !== "darwin";
 let root, bin, home, cache, allow, n = 0;
 
@@ -21,8 +22,7 @@ before(() => {
   if (skip) return;
   root = realpathSync(mkdtempSync(join(tmpdir(), "appledev-test-")));
   bin = join(root, "appledev-test");
-  const r = spawnSync("clang", ["-DAPPLEDEV_TEST", "-Wall", "-o", bin, src,
-    "-framework", "ApplicationServices", "-framework", "CoreFoundation"], { encoding: "utf8" });
+  const r = spawnSync("clang", compileArgs(bin, ["-DAPPLEDEV_TEST"]), { encoding: "utf8" });
   assert.equal(r.status, 0, r.stderr);
   home = join(root, "home");
   cache = join(home, "cache");
@@ -207,7 +207,7 @@ test("the home is the account database's, never the environment's", { skip }, ()
   }
   // the real thing: a forged HOME with its own run dir and a program to run is not obeyed
   const prod = join(root, "appledev-prod");
-  const b = spawnSync("clang", ["-o", prod, src, "-framework", "ApplicationServices", "-framework", "CoreFoundation"], { encoding: "utf8" });
+  const b = spawnSync("clang", compileArgs(prod), { encoding: "utf8" });
   assert.equal(b.status, 0, b.stderr);
   const fh = join(root, "forged");
   const fdir = join(fh, "Library", "Caches", "appledev", "run", "x");
@@ -224,14 +224,13 @@ test("the home is the account database's, never the environment's", { skip }, ()
   assert.ok(!existsSync(join(fdir, "code")) && !existsSync(join(fdir, "out")), "the forged request dir was answered");
 });
 
-test("the app is signed with the hardened runtime, and the only entitlement is Apple events", { skip }, () => {
+test("the app is signed with the hardened runtime, and the only entitlements are Apple events and the camera", { skip }, () => {
   assert.equal(BUNDLE_ID, "io.github.johanneshoh.appledev");
   assert.ok(codesignArgs("X", "b").join(" ").includes("--options runtime"));
   assert.deepEqual(codesignArgs("X", "b", "e.plist").slice(5, 7), ["--entitlements", "e.plist"]);
   const bundle = join(root, "signed", "appledev.app");
   mkdirSync(join(bundle, "Contents", "MacOS"), { recursive: true });
-  const b = spawnSync("clang", ["-o", join(bundle, "Contents", "MacOS", "appledev"), src,
-    "-framework", "ApplicationServices", "-framework", "CoreFoundation"], { encoding: "utf8" });
+  const b = spawnSync("clang", compileArgs(join(bundle, "Contents", "MacOS", "appledev")), { encoding: "utf8" });
   assert.equal(b.status, 0, b.stderr);
   writeFileSync(join(bundle, "Contents", "Info.plist"), `<?xml version="1.0" encoding="UTF-8"?>
 <plist version="1.0"><dict><key>CFBundleIdentifier</key><string>${BUNDLE_ID}</string>
@@ -243,10 +242,13 @@ test("the app is signed with the hardened runtime, and the only entitlement is A
   assert.equal(s.status, 0, s.stderr);
   const d = spawnSync("codesign", ["-d", "--verbose=2", "--entitlements", "-", bundle], { encoding: "utf8" });
   assert.match(d.stderr, /flags=0x[0-9a-f]+\([^)]*runtime/);
-  // Apple events (open-devices' osascript is refused without it), and nothing else
+  // Apple events (open-devices' osascript is refused without it), the camera
+  // (record-iphone: the iPhone's screen is a capture device), and nothing else
   const keys = [...ENTITLEMENTS.matchAll(/<key>([^<]+)<\/key>/g)].map((m) => m[1]);
-  assert.deepEqual(keys, ["com.apple.security.automation.apple-events"]);
+  assert.deepEqual(keys, ["com.apple.security.automation.apple-events", "com.apple.security.device.camera"]);
   assert.match(d.stdout + d.stderr, /com\.apple\.security\.automation\.apple-events/);
+  assert.match(d.stdout + d.stderr, /com\.apple\.security\.device\.camera/);
+  assert.ok(!/audio-input|microphone/.test(ENTITLEMENTS));
   const bs = readFileSync(join(here, "..", "appledev", "build.mjs"), "utf8").replace(/\/\/.*$/gm, "");
   assert.ok(!/allow-dyld|disable-library-validation|allow-unsigned|allow-jit|get-task-allow|disable-executable-page-protection/.test(bs));
 });
@@ -324,8 +326,74 @@ test("the default allow-list names exactly the three owner folders", () => {
 });
 
 test("the launcher never prompts or edits privacy settings", () => {
-  const c = readFileSync(src, "utf8");
+  const c = readFileSync(src, "utf8") + readFileSync(rec, "utf8");
   assert.ok(!/AXIsProcessTrustedWithOptions|CGRequestScreenCaptureAccess|tccutil|TCC\.db|sqlite|open -b|x-apple\.systempreferences/.test(c));
+});
+
+/** The body of the C/ObjC function whose definition starts with `head`. */
+function body(text, head) {
+  const i = text.indexOf(head);
+  assert.ok(i >= 0, head);
+  let depth = 0;
+  for (let j = text.indexOf("{", i); j < text.length; j++) {
+    if (text[j] === "{") depth++;
+    else if (text[j] === "}" && --depth === 0) return text.slice(i, j + 1);
+  }
+  throw new Error(`no end for ${head}`);
+}
+
+test("record-iphone takes one whole number of seconds, 1..600, and nothing else", { skip }, () => {
+  for (const args of [["record-iphone"], ["record-iphone", "5", "x"], ["record-iphone", "5", "/tmp/out.mov"]]) {
+    const r = ask(args);
+    assert.equal(r.status, 64, JSON.stringify(args));
+    assert.match(r.err, /unknown command/);
+  }
+  for (const a of ["0", "601", "1000", "-1", "+5", "05", "5.0", "1e2", " 5", "5 ", "0x10", "", "abc", "/tmp/x.mov", "99999999999"]) {
+    const r = ask(["record-iphone", a]);
+    assert.equal(r.status, 64, JSON.stringify(a));
+    assert.equal(r.code, "64");
+    assert.match(r.err, /whole number from 1 to 600/);
+    assert.equal(r.out, "");
+  }
+  for (const [a, n] of [["1", 1], ["600", 600], ["42", 42]]) {
+    const r = ask(["record-iphone", a]);
+    assert.equal(r.status, 0, r.err);
+    const [said, path] = r.out.trim().split("\n");
+    assert.equal(said, `would record ${n} s`);
+    // the app picks the path: its own cache, rec-<time>.mov
+    assert.match(path, new RegExp(`^${cache.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}/rec-\\d+(-\\d)?\\.mov$`));
+  }
+});
+
+test("record-iphone records video only and starts no program", () => {
+  const m = readFileSync(rec, "utf8").replace(/\/\*[\s\S]*?\*\//g, "");
+  assert.ok(!/NSTask|posix_spawn|execv|system\(|popen\(|getenv\(/.test(m));
+  assert.ok(!/AVMediaTypeAudio|requestAccessForMediaType:AVMediaTypeAudio/.test(m));
+  assert.match(m, /addInputWithNoConnections/);
+  assert.match(m, /kCMIOHardwarePropertyAllowScreenCaptureDevices/);
+  assert.match(m, /isEqualToString:@"iOS Device"/);
+});
+
+test("doctor reads the camera grant and never asks for it", { skip }, () => {
+  const m = readFileSync(rec, "utf8");
+  const status = body(m, "const char *appledev_camera_status(void)");
+  assert.match(status, /authorizationStatusForMediaType:AVMediaTypeVideo/);
+  assert.ok(!/requestAccess/.test(status));
+  const doctor = body(readFileSync(src, "utf8"), "static int c_doctor(void)");
+  assert.match(doctor, /appledev_camera_status\(\)/);
+  assert.ok(!/record_iphone|requestAccess/.test(doctor));
+  // the one request for access sits in record-iphone
+  assert.equal((m.match(/requestAccessForMediaType/g) ?? []).length, 1);
+  assert.match(body(m, "int appledev_record_iphone("), /requestAccessForMediaType:AVMediaTypeVideo/);
+  const r = ask(["doctor"]);
+  assert.equal(r.status, 0, r.err);
+  assert.match(r.out, /^camera: (yes|no|restricted|not asked yet)$/m);
+});
+
+test("Info.plist says why the camera is used, and asks for no microphone", () => {
+  const p = plist("d", "s");
+  assert.match(p, /<key>NSCameraUsageDescription<\/key><string>[^<]*iPhone[^<]*<\/string>/);
+  assert.ok(!/NSMicrophoneUsageDescription/.test(p));
 });
 
 test("the shim's wait is longer than anything the app lets a request run", () => {
@@ -335,6 +403,12 @@ test("the shim's wait is longer than anything the app lets a request run", () =>
   // install-watch: watch lookup (30) then the install (600), all inside the deadline
   assert.ok(30 + 600 <= APP_DEADLINE_S);
   assert.match(c, /if \(timeout_s > left\) timeout_s = \(int\)left;/);
+  // record-iphone: ask for the grant, find the iPhone, start, the longest recording, finish the file
+  const h = readFileSync(join(here, "..", "appledev", "record.h"), "utf8");
+  const k = (name) => Number(h.match(new RegExp(`#define ${name} (\\d+)`))[1]);
+  assert.equal(k("REC_MAX_S"), 600);
+  assert.ok(k("REC_ASK_S") + 2 * k("REC_FIND_S") + k("REC_MAX_S") + k("REC_FINISH_S") < APP_DEADLINE_S);
+  assert.match(readFileSync(rec, "utf8"), /time\(0\) \+ REC_ASK_S \+ 2 \* REC_FIND_S \+ seconds \+ REC_FINISH_S > deadline/);
 });
 
 function fakeApp() {

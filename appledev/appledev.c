@@ -23,6 +23,10 @@
  * UDID comes from `xcrun devicectl`, not from a per-user Python install, which
  * any process of this user could edit and so run with these grants.
  *
+ * record-iphone (record.m) runs no program at all: it records the iPhone's
+ * screen in this process with AVFoundation, for a whole number of seconds the
+ * caller gives (1..600) and to a path the app picks under its cache.
+ *
  * Every refusal after the request dir is accepted is also written to `err`
  * and `code`, so the CLI shim never waits on an app that already said no.
  *
@@ -49,6 +53,8 @@
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+
+#include "record.h"   /* record-iphone and the camera line (record.m) */
 
 extern char **environ;
 
@@ -356,16 +362,36 @@ static const char *local_network(void) {
   return e == EHOSTUNREACH || e == EPERM ? "no" : "unknown";
 }
 
+/* record-iphone's one argument: a plain decimal 1..REC_MAX_S, nothing else
+ * (no sign, no leading zero, no spaces, no fraction). */
+static int parse_seconds(const char *s) {
+  size_t n = strlen(s);
+  if (n < 1 || n > 3 || s[0] < '1' || s[0] > '9') return -1;
+  for (size_t i = 1; i < n; i++) if (s[i] < '0' || s[i] > '9') return -1;
+  int v = atoi(s);
+  return v >= 1 && v <= REC_MAX_S ? v : -1;
+}
+
+static int c_record_iphone(const char *arg) {
+  int secs = parse_seconds(arg);
+  if (secs < 0) return fail(64, "record-iphone: seconds must be a whole number from 1 to 600");
+  return appledev_record_iphone(cache, secs, deadline);
+}
+
 static int c_doctor(void) {
   int ax = AXIsProcessTrusted();
   int sr = CGPreflightScreenCaptureAccess();
   const char *ln = local_network();
+  const char *cam = appledev_camera_status();   /* reads only, never prompts */
   printf("accessibility: %s\n", ax ? "yes" : "no");
   printf("screen_recording: %s\n", sr ? "yes" : "no");
   printf("local_network: %s\n", ln);
+  printf("camera: %s\n", cam);
   if (!ax) puts("fix accessibility: System Settings > Privacy & Security > Accessibility > switch on appledev");
   if (!sr) puts("fix screen_recording: System Settings > Privacy & Security > Screen & System Audio Recording > switch on appledev");
   if (strcmp(ln, "yes")) puts("fix local_network: System Settings > Privacy & Security > Local Network > switch on appledev");
+  if (!strcmp(cam, "not asked yet")) puts("fix camera: connect the iPhone, run `appledev record-iphone 1` once and click Allow");
+  else if (strcmp(cam, "yes")) puts("fix camera: System Settings > Privacy & Security > Camera > switch on appledev");
   return 0;
 }
 
@@ -378,8 +404,9 @@ static int dispatch(int argc, char **v) {
   if (!strcmp(c, "list-devices") && argc == 1) return c_list_devices();
   if (!strcmp(c, "install-watch") && argc == 2) return c_install_watch(v[1]);
   if (!strcmp(c, "shot") && argc == 2 && !strcmp(v[1], "xcode")) return c_shot();
+  if (!strcmp(c, "record-iphone") && argc == 2) return c_record_iphone(v[1]);
   if (!strcmp(c, "doctor") && argc == 1) return c_doctor();
-  return fail(64, "unknown command or arguments (watch-udid, open-devices, list-devices, install-watch <path>, shot xcode, doctor)");
+  return fail(64, "unknown command or arguments (watch-udid, open-devices, list-devices, install-watch <path>, shot xcode, record-iphone <seconds>, doctor)");
 }
 
 static int private_dir(const char *path, struct stat *st) {

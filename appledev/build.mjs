@@ -60,7 +60,15 @@ const appDir = process.env.APPLEDEV_APP_DIR || join(HOME, "Applications");
 const app = join(appDir, "appledev.app");
 const signDir = process.env.APPLEDEV_SIGNING_DIR || join(HOME, "Library", "Application Support", "appledev", "signing");
 const kc = join(signDir, "appledev-signing.keychain-db");
-const FRAMEWORKS = ["-framework", "ApplicationServices", "-framework", "CoreFoundation"];
+/** The app's sources (record.m is Objective-C for AVFoundation) and what they link. */
+export const SOURCES = ["appledev.c", "record.m"];
+const HEADERS = ["record.h"];
+export const FRAMEWORKS = ["-framework", "ApplicationServices", "-framework", "CoreFoundation", "-framework", "AVFoundation",
+  "-framework", "CoreMediaIO", "-framework", "CoreMedia", "-framework", "Foundation"];
+/** clang's arguments after the compiler: the build and the tests compile the same way. */
+export function compileArgs(out, extra = [], dir = here) {
+  return [...extra, "-Wall", "-fobjc-arc", "-o", out, ...SOURCES.map((f) => join(dir, f)), ...FRAMEWORKS];
+}
 
 // Apple's tools by absolute path (a bare name would be looked up on a PATH whose
 // first folder a same-user process can write), with a fresh environment.
@@ -167,13 +175,16 @@ function signingPassword() {
 
 const keychains = () => sec("list-keychains", "-d", "user").stdout.split("\n").map((l) => l.trim().replace(/^"|"$/g, "")).filter(Boolean);
 
-/** The one entitlement: Apple events to Xcode and System Events (the hardened
- *  runtime blocks them without it). Nothing that re-enables DYLD injection,
- *  unsigned code or unvalidated libraries. */
+/** Two entitlements, the ones the hardened runtime blocks without: Apple events
+ *  to Xcode and System Events (open-devices), and the camera (record-iphone; the
+ *  iPhone's screen is a capture device). Nothing that re-enables DYLD
+ *  injection, unsigned code or unvalidated libraries, and no microphone: the
+ *  recording is video only. */
 export const ENTITLEMENTS = `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
 <key>com.apple.security.automation.apple-events</key><true/>
+<key>com.apple.security.device.camera</key><true/>
 </dict></plist>
 `;
 
@@ -201,8 +212,9 @@ function sign(bundle, cert, entitlements) {
   }
 }
 
-const source = readFileSync(join(here, "appledev.c"));
-const plist = (digest, signer) => `<?xml version="1.0" encoding="UTF-8"?>
+const source = Buffer.concat([...SOURCES, ...HEADERS].map((f) => readFileSync(join(here, f))));
+/** The app's Info.plist. */
+export const plist = (digest, signer) => `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
 <key>CFBundleIdentifier</key><string>${BUNDLE_ID}</string>
@@ -214,6 +226,7 @@ const plist = (digest, signer) => `<?xml version="1.0" encoding="UTF-8"?>
 <key>CFBundleVersion</key><string>1</string>
 <key>LSUIElement</key><true/>
 <key>NSAppleEventsUsageDescription</key><string>appledev opens Xcode's Devices and Simulators window.</string>
+<key>NSCameraUsageDescription</key><string>appledev records the screen of the iPhone connected by USB, as QuickTime does.</string>
 <key>AppleDevDigest</key><string>${digest}</string>
 <key>AppleDevSigning</key><string>${signer}</string>
 </dict></plist>
@@ -253,7 +266,7 @@ export function main() {
     } else {
       const staged = join(tmp, "appledev.app");
       mkdirSync(join(staged, "Contents", "MacOS"), { recursive: true });
-      run(CLANG, ["-O2", "-Wall", "-o", join(staged, "Contents", "MacOS", "appledev"), join(here, "appledev.c"), ...FRAMEWORKS]);
+      run(CLANG, compileArgs(join(staged, "Contents", "MacOS", "appledev"), ["-O2"]));
       writeFileSync(join(staged, "Contents", "Info.plist"), plist(digest, signer));
       const ents = join(tmp, "entitlements.plist");
       writeFileSync(ents, ENTITLEMENTS);

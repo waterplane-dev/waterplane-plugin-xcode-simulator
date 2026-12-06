@@ -113,7 +113,8 @@ if (import.meta.url === `file://${process.argv[1]}` || process.argv[1]?.endsWith
     process.exit(64);
   }
   let { out, err, code } = runViaApp(args);
-  if (code !== 0 && args.length === 1 && args[0] === "watch-udid") {
+  // Only for "no watch found" (1): a refusal or a timeout stays visible.
+  if (code === 1 && args.length === 1 && args[0] === "watch-udid") {
     const udids = watchUdidFallback();
     if (udids.length) {
       out = udids.join("\n") + "\n";

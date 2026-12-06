@@ -265,9 +265,13 @@ test("the build starts Apple's tools by absolute path, never with the password i
   assert.ok(!/\b(run|spawnSync|execFileSync|sec)\(\s*"(security|codesign|clang|openssl|git|plutil)"/.test(bs));
   assert.match(bs, /SECURITY = "\/usr\/bin\/security", CODESIGN = "\/usr\/bin\/codesign", CLANG = "\/usr\/bin\/clang"/);
   // the password leaves process.env before any child starts
-  const del = bs.indexOf("delete process.env.APPLEDEV_SIGNING_PASSWORD");
+  const del = bs.indexOf("delete process.env.APPLEDEV_SIGNING_PASSWORD_FILE");
   assert.ok(del > 0 && del < bs.indexOf("spawnSync("));
-  assert.equal((bs.match(/process\.env\.APPLEDEV_SIGNING_PASSWORD/g) ?? []).length, 2);
+  // never taken from the environment as a value (ps -E shows a process's starting environment)
+  assert.match(bs, /refusing the password as an environment value/);
+  assert.ok(!/=\s*\(?process\.env\.APPLEDEV_SIGNING_PASSWORD\b(?!_FILE)/.test(bs));
+  assert.match(bs, /unlinkSync\(f\)/);
+  assert.ok(!/run\(\s*"wp-secret"/.test(bs));
   // the keychain password goes through `security -i` on stdin, never into an argument, and is
   // not rotated mid-build (a kill between changing it and storing it would lose the keychain)
   assert.ok(!/\bsec\([^)]*"-[pk]", (password|pw)\b/.test(bs));

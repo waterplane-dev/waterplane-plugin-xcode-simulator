@@ -8,7 +8,7 @@
 // build is the one thing that needs it, so re-signing (and so impersonating the
 // app the grants belong to) takes the owner's fingerprint:
 //   wp-secret exec --why "rebuild appledev.app" \
-//     --secret APPLEDEV_SIGNING_PASSWORD=appledev-signing-password -- node appledev/build.mjs
+//     --as-tmpfile APPLEDEV_SIGNING_PASSWORD_FILE=appledev-signing-password -- node appledev/build.mjs
 // The keychain is locked again as soon as codesign is done. The password never
 // appears in a process's arguments (`security -i` takes it on stdin), and the
 // keychain stays unlocked only for the one codesign call. It is not rotated: a
@@ -33,9 +33,22 @@ import { userInfo } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
-// The signing password is needed in this process only: no child inherits it.
-const envPassword = (process.env.APPLEDEV_SIGNING_PASSWORD || "").trim();
-delete process.env.APPLEDEV_SIGNING_PASSWORD;
+// The signing password comes as a FILE the vault writes (--as-tmpfile), never
+// as an environment value: macOS serves a process's starting environment to
+// every process of the same user (`ps -E`), whatever node later deletes. The
+// file is read and deleted at once, so it exists for milliseconds, not the build.
+function takePasswordFile() {
+  const f = process.env.APPLEDEV_SIGNING_PASSWORD_FILE;
+  delete process.env.APPLEDEV_SIGNING_PASSWORD_FILE;
+  if (!f) return "";
+  try { return readFileSync(f, "utf8").trim(); } finally { try { unlinkSync(f); } catch { /* the vault cleans it */ } }
+}
+if (process.env.APPLEDEV_SIGNING_PASSWORD) {
+  delete process.env.APPLEDEV_SIGNING_PASSWORD;
+  console.error("appledev build: refusing the password as an environment value (readable with `ps -E`); use --as-tmpfile APPLEDEV_SIGNING_PASSWORD_FILE=appledev-signing-password");
+  process.exit(64);
+}
+const envPassword = takePasswordFile();
 
 const here = dirname(fileURLToPath(import.meta.url));
 // The account database, never $HOME: the app itself reads its home the same way.
@@ -79,7 +92,9 @@ export function secInteractive(commands, { tool = SECURITY, env = SYS_ENV } = {}
 
 const legacyPasswordFile = join(signDir, "password");
 const newPassword = () => randomBytes(24).toString("hex");
-const vaultPut = (pw) => run("wp-secret", ["put", VAULT_ID, "--stdin", "--no-lease", "--why",
+// The owner's own wp-secret by absolute path, not whatever PATH finds first.
+const WP_SECRET = join(HOME, ".local", "bin", "wp-secret");
+const vaultPut = (pw) => run(WP_SECRET, ["put", VAULT_ID, "--stdin", "--no-lease", "--why",
   "appledev.app signing keychain password: re-signing needs the owner"], { input: pw });
 
 let knownPassword = null;   // the password of a keychain made by this run (already in the vault)
@@ -129,7 +144,13 @@ function identity() {
       const out = sec("find-certificate", "-c", CN, "-Z", kc).stdout;
       const m = out.match(/SHA-1 hash:\s*([0-9A-F]+)/);
       if (m) return m[1];
-    } catch (e) { if (attempt) throw e; }
+    } catch (e) {
+      // An existing keychain that cannot be read is a problem to look at, never a
+      // reason to replace it: that would drop the identity the grants belong to.
+      if (existsSync(kc)) throw new Error(`cannot read the signing certificate from ${kc}; not replacing it:\n${e.message}`);
+      if (attempt) throw e;
+    }
+    if (existsSync(kc)) throw new Error(`${kc} holds no "${CN}" certificate; not replacing it`);
     createIdentity();
   }
   throw new Error("no signing identity");
@@ -139,7 +160,7 @@ function signingPassword() {
   if (knownPassword) return knownPassword;
   if (!envPassword) {
     throw new Error("signing needs the keychain password from the vault (one fingerprint):\n" +
-      `  wp-secret exec --why "rebuild appledev.app" --secret APPLEDEV_SIGNING_PASSWORD=${VAULT_ID} -- node appledev/build.mjs`);
+      `  wp-secret exec --why "rebuild appledev.app" --as-tmpfile APPLEDEV_SIGNING_PASSWORD_FILE=${VAULT_ID} -- node appledev/build.mjs`);
   }
   return envPassword;
 }

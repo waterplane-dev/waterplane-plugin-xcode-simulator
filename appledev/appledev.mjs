@@ -79,6 +79,25 @@ export function runViaApp(args, { home = homedir(), timeoutMs = SHIM_TIMEOUT_MS,
   }
 }
 
+/** The watch's UDID without the app, for when devicectl lists no watch yet (it
+ *  does only once Xcode has connected to it). Runs in THIS process, with no
+ *  grant: pymobiledevice3 asks the iPhone over the cable which watch is paired.
+ *  It is the owner's own pip install, which is exactly why the app never runs it. */
+export const PMD3 = (home = homedir()) => join(home, ".local", "share", "pymobiledevice3", "bin", "pymobiledevice3");
+
+export function parseCompanionList(text) {
+  try {
+    const v = JSON.parse(text);
+    return (Array.isArray(v) ? v : []).filter((u) => typeof u === "string" && /^[0-9A-Fa-f-]{20,40}$/.test(u));
+  } catch { return []; }
+}
+
+export function watchUdidFallback({ home = homedir(), runner = spawnSync } = {}) {
+  const r = runner(PMD3(home), ["companion", "list"], { encoding: "utf8", env: { PATH: "/usr/bin:/bin", HOME: home } });
+  if (r.error || r.status !== 0) return [];
+  return parseCompanionList(r.stdout || "");
+}
+
 function alive(pid) {
   try { process.kill(pid, 0); return true; } catch (e) { return e.code === "EPERM"; }
 }
@@ -93,7 +112,15 @@ if (import.meta.url === `file://${process.argv[1]}` || process.argv[1]?.endsWith
     process.stderr.write("usage: appledev watch-udid | open-devices | list-devices | install-watch <path> | shot xcode | doctor\n");
     process.exit(64);
   }
-  const { out, err, code } = runViaApp(args);
+  let { out, err, code } = runViaApp(args);
+  if (code !== 0 && args.length === 1 && args[0] === "watch-udid") {
+    const udids = watchUdidFallback();
+    if (udids.length) {
+      out = udids.join("\n") + "\n";
+      err = "appledev: devicectl lists no watch yet; UDID from pymobiledevice3 run outside the app (no grants)\n";
+      code = 0;
+    }
+  }
   process.stdout.write(out);
   process.stderr.write(err);
   process.exit(code);

@@ -18,12 +18,10 @@
  * too. HOME is never read from the environment: the account database says
  * where the home is (the caller of `open` chooses the app's environment).
  *
- * pymobiledevice3 is a per-user Python install, writable by any process of
- * this user. It runs with this app's grants only while its whole tree and the
- * interpreter's tree hash to the digest pinned into this binary at build time
- * (build.mjs, which needs the signing key and so the owner). A changed install
- * is refused until the app is rebuilt. A swap between that check and the exec
- * is not closed; only a root-owned install would.
+ * No program of the owner's is ever run: every child is an Apple platform
+ * binary at an absolute path (xcrun, osascript, screencapture). The watch's
+ * UDID comes from `xcrun devicectl`, not from a per-user Python install, which
+ * any process of this user could edit and so run with these grants.
  *
  * Every refusal after the request dir is accepted is also written to `err`
  * and `code`, so the CLI shim never waits on an app that already said no.
@@ -35,10 +33,8 @@
 #include <ApplicationServices/ApplicationServices.h>
 #include <arpa/inet.h>
 #include <dns_sd.h>
-#include <CommonCrypto/CommonDigest.h>
 #include <errno.h>
 #include <fcntl.h>
-#include <fts.h>
 #include <pwd.h>
 #include <limits.h>
 #include <netinet/in.h>
@@ -69,7 +65,6 @@ static char cache[PATH_MAX];      /* ~/Library/Caches/appledev */
 static char *cenv[8];             /* the children's environment */
 static char env_home[PATH_MAX + 8], env_user[128];
 
-static char pmd[PATH_MAX];
 #ifdef APPLEDEV_TEST
 static char fake[PATH_MAX];   /* $HOME/fake-tool prints its environment and arguments */
 #define XCRUN fake
@@ -97,7 +92,6 @@ static void build_env(void) {
   cenv[n++] = env_user;
   cenv[n++] = (char *)"PATH=/usr/bin:/bin:/usr/sbin:/sbin";
   cenv[n++] = (char *)"LANG=en_US.UTF-8";
-  cenv[n++] = (char *)"PYTHONDONTWRITEBYTECODE=1";   /* the pinned tree must not change under a run */
   cenv[n] = 0;
 }
 
@@ -151,136 +145,6 @@ static int run(char *const argv[], char *buf, size_t cap, int timeout_s) {
   return WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
 }
 
-/* ---- the pinned pymobiledevice3 ----------------------------------------- */
-
-static int fts_cmp(const FTSENT **a, const FTSENT **b) { return strcmp((*a)->fts_name, (*b)->fts_name); }
-
-static void hash_str(CC_SHA256_CTX *c, char tag, const char *s, size_t n) {
-  CC_SHA256_Update(c, &tag, 1);
-  CC_SHA256_Update(c, s, (CC_LONG)n);
-  CC_SHA256_Update(c, "", 1);
-}
-
-/* Hash one tree: every path, type, mode, symlink target and file content. */
-static int hash_tree(const char *root, CC_SHA256_CTX *c) {
-  char *paths[] = {(char *)root, 0};
-  FTS *t = fts_open(paths, FTS_PHYSICAL | FTS_NOCHDIR, fts_cmp);
-  if (!t) return -1;
-  size_t rl = strlen(root);
-  static char buf[65536];
-  int bad = 0;
-  FTSENT *e;
-  while (!bad && (e = fts_read(t))) {
-    const char *rel = e->fts_path + rl;
-    char meta[64];
-    snprintf(meta, sizeof meta, "%o", (unsigned)(e->fts_statp->st_mode & 07777));
-    switch (e->fts_info) {
-    case FTS_D:
-      hash_str(c, 'D', rel, strlen(rel)); hash_str(c, 'm', meta, strlen(meta));
-      break;
-    case FTS_DP:
-      break;
-    case FTS_SL: case FTS_SLNONE: {
-      char tgt[PATH_MAX];
-      ssize_t n = readlink(e->fts_path, tgt, sizeof tgt - 1);
-      if (n < 0) { bad = 1; break; }
-      hash_str(c, 'L', rel, strlen(rel)); hash_str(c, 't', tgt, (size_t)n);
-      break;
-    }
-    case FTS_F: {
-      int fd = open(e->fts_path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
-      struct stat st;
-      if (fd < 0 || fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_size != e->fts_statp->st_size) {
-        if (fd >= 0) close(fd);
-        bad = 1; break;
-      }
-      hash_str(c, 'F', rel, strlen(rel)); hash_str(c, 'm', meta, strlen(meta));
-      off_t left = st.st_size;
-      while (left > 0) {
-        ssize_t g = read(fd, buf, sizeof buf);
-        if (g <= 0) { bad = 1; break; }
-        if (g > left) g = (ssize_t)left;
-        CC_SHA256_Update(c, buf, (CC_LONG)g);
-        left -= g;
-      }
-      close(fd);
-      break;
-    }
-    default:
-      bad = 1;   /* unreadable, a device, a socket: not something we pin */
-    }
-  }
-  fts_close(t);
-  return bad ? -1 : 0;
-}
-
-/* sha256 over colon-separated absolute roots, as 64 hex chars. */
-static int tree_digest(const char *roots, char hex[65]) {
-  CC_SHA256_CTX c;
-  CC_SHA256_Init(&c);
-  char copy[4096], *save = 0;
-  if (strlen(roots) >= sizeof copy) return -1;
-  snprintf(copy, sizeof copy, "%s", roots);
-  for (char *r = strtok_r(copy, ":", &save); r; r = strtok_r(0, ":", &save)) {
-    if (r[0] != '/') return -1;
-    hash_str(&c, 'R', r, strlen(r));
-    if (hash_tree(r, &c)) return -1;
-  }
-  unsigned char d[CC_SHA256_DIGEST_LENGTH];
-  CC_SHA256_Final(d, &c);
-  for (int i = 0; i < 32; i++) snprintf(hex + 2 * i, 3, "%02x", d[i]);
-  return 0;
-}
-
-#ifdef APPLEDEV_DIGEST_TOOL
-/* Throwaway tool built by build.mjs (and the tests): prints tree_digest(argv[1]). */
-int main(int argc, char **argv) {
-  char hex[65];
-  if (argc != 2 || tree_digest(argv[1], hex)) return 1;
-  puts(hex);
-  return 0;
-}
-#else
-
-/* What pymobiledevice3 must hash to. Fixed into the binary by build.mjs. */
-#ifdef APPLEDEV_TEST
-static const char *pin_roots, *pin_digest, *pin_python;   /* from APPLEDEV_TEST_PMD_* */
-#else
-#ifdef PMD_DIGEST
-static const char *pin_roots = PMD_ROOTS, *pin_digest = PMD_DIGEST, *pin_python = PMD_PYTHON;
-#else
-static const char *pin_roots, *pin_digest, *pin_python;
-#endif
-#endif
-
-/* 1 if pymobiledevice3 and its Python are exactly what was pinned; else says why. */
-static int pmd_trusted(void) {
-  static int checked = -1;
-  if (checked >= 0) return checked;
-  checked = 0;
-  if (!pin_roots || !pin_digest) {
-    fail(77, "pymobiledevice3 is not pinned in this build; rebuild with: node appledev/build.mjs");
-    return 0;
-  }
-  char first[PATH_MAX], hex[65];
-  snprintf(first, sizeof first, "%s", pin_roots);
-  char *colon = strchr(first, ':');
-  if (colon) *colon = 0;
-  size_t fl = strlen(first);
-  if (strncmp(pmd, first, fl) || pmd[fl] != '/') { fail(77, "pymobiledevice3 is outside the pinned install"); return 0; }
-  if (pin_python) {
-    char py[PATH_MAX], real[PATH_MAX];
-    snprintf(py, sizeof py, "%s/bin/python3", first);
-    if (!realpath(py, real) || strcmp(real, pin_python)) { fail(77, "pymobiledevice3's Python is not the pinned interpreter"); return 0; }
-  }
-  if (tree_digest(pin_roots, hex) || strcmp(hex, pin_digest)) {
-    fail(77, "pymobiledevice3 or its Python changed since appledev was built; refusing to run it with these privacy grants. Rebuild: node appledev/build.mjs");
-    return 0;
-  }
-  checked = 1;
-  return 1;
-}
-
 /* ---- watch UDIDs -------------------------------------------------------- */
 
 static int hexch(char c) { return (c >= '0' && c <= '9') || (c >= 'A' && c <= 'F'); }
@@ -299,16 +163,22 @@ static int scan_udids(const char *s, char out[][32], int max) {
   return n;
 }
 
+/* Physical watches, from devicectl (an Apple binary), as the table lists them:
+ * one row each, the model column ends in a watch model code "(Watch7,13)" and
+ * the identifier column holds the UDID. Rows are chosen here, not by a
+ * `--filter` on a platform field (devicectl is retiring those names, and an
+ * unknown one makes it fail). devicectl lists a physical watch only while
+ * Xcode is connected to it: `open-devices` is what makes that happen. */
 static int watch_udids(char out[][32], int max) {
   static char buf[65536];
-  char *c1[] = {pmd, (char *)"companion", (char *)"list", 0};
+  char *a[] = {XCRUN, (char *)"--no-cache", (char *)"devicectl", (char *)"list", (char *)"devices",
+               (char *)"--filter", (char *)"reality == 'physical'", 0};
+  if (run(a, buf, sizeof buf, 30) != 0) return 0;
   int n = 0;
-  if (!pmd_trusted()) return -1;
-  if (run(c1, buf, sizeof buf, 30) == 0) n = scan_udids(buf, out, max);
-  if (n == 0) {
-    fprintf(stderr, "appledev: companion list found no watch; trying bonjour\n");
-    char *c2[] = {pmd, (char *)"bonjour", (char *)"mobdev2", 0};
-    if (run(c2, buf, sizeof buf, 30) == 0) n = scan_udids(buf, out, max);
+  char *save = 0;
+  for (char *line = strtok_r(buf, "\n", &save); line && n < max; line = strtok_r(0, "\n", &save)) {
+    if (!strstr(line, "(Watch")) continue;
+    n += scan_udids(line, out + n, max - n);
   }
   return n;
 }
@@ -369,7 +239,7 @@ static int c_watch_udid(void) {
   char u[8][32];
   int n = watch_udids(u, 8);
   if (n < 0) return 77;
-  if (!n) return fail(1, "no Apple Watch found (is the iPhone connected and unlocked?)");
+  if (!n) return fail(1, "no Apple Watch found: devicectl lists a watch only while Xcode is connected to it (run `appledev open-devices`, wait for it to appear, retry; `appledev list-devices` shows what devicectl sees)");
   for (int i = 0; i < n; i++) puts(u[i]);
   return 0;
 }
@@ -522,11 +392,9 @@ static int serve(const char *dir) {
 int main(int argc, char **argv) {
   const char *h;
 #ifdef APPLEDEV_TEST
-  /* tests only: a scratch home, and where the fake tools and pins live */
+  /* tests only: a scratch home, and where the fake tools live */
   h = getenv("HOME");
   const char *tc = getenv("APPLEDEV_TEST_CACHE");
-  pin_roots = getenv("APPLEDEV_TEST_PMD_ROOTS");
-  pin_digest = getenv("APPLEDEV_TEST_PMD_DIGEST");
 #else
   /* never the environment: whoever runs `open` chooses the app's environment */
   struct passwd *pw = getpwuid(getuid());
@@ -541,7 +409,6 @@ int main(int argc, char **argv) {
 #ifdef APPLEDEV_TEST
   snprintf(fake, sizeof fake, "%s/fake-tool", home);
 #endif
-  snprintf(pmd, sizeof pmd, "%s/.local/share/pymobiledevice3/bin/pymobiledevice3", home);
   build_env();   /* before anything else: nothing inherited reaches a child */
 
   /* Until the request dir is accepted there is nowhere trustworthy to answer
@@ -582,4 +449,3 @@ int main(int argc, char **argv) {
   write_code(dir, code);
   return code;
 }
-#endif /* APPLEDEV_DIGEST_TOOL */

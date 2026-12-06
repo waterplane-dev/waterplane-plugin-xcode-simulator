@@ -9,20 +9,33 @@
 // app the grants belong to) takes the owner's fingerprint:
 //   wp-secret exec --why "rebuild appledev.app" \
 //     --secret APPLEDEV_SIGNING_PASSWORD=appledev-signing-password -- node appledev/build.mjs
-// The keychain is locked again as soon as codesign is done. The first build
-// (or the first one after an older build left a password file) stores a new
-// password in the vault itself.
+// The keychain is locked again as soon as codesign is done. The password never
+// appears in a process's arguments (`security -i` takes it on stdin), and the
+// keychain stays unlocked only for the one codesign call. It is not rotated: a
+// copy of the keychain file keeps its old password, so a rotation spends nothing
+// and a kill between changing it and storing it would lose the keychain. An
+// older build left a password file beside the keychain: any process of this
+// user may have copied both, so that identity is replaced by a new one (before
+// the owner has given any grant to the old one, which would be lost).
 //
-// pymobiledevice3 (a per-user Python install any same-user process can edit) is
-// pinned: its venv and the interpreter's tree are hashed here and the digest is
-// compiled into the app, which refuses to run it when it no longer matches.
+// Every tool runs by absolute path with a scrubbed environment (the signing
+// password is removed from this process's own environment first), and the build
+// refuses to compile an appledev/ folder with uncommitted changes (a same-user
+// process could have edited appledev.c) unless told --allow-dirty.
+//
+// The app runs no program of the owner's (the watch UDID comes from devicectl),
+// so there is nothing user-writable to pin.
 import { execFileSync, spawnSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync,
-  realpathSync, renameSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+  renameSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { userInfo } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+
+// The signing password is needed in this process only: no child inherits it.
+const envPassword = (process.env.APPLEDEV_SIGNING_PASSWORD || "").trim();
+delete process.env.APPLEDEV_SIGNING_PASSWORD;
 
 const here = dirname(fileURLToPath(import.meta.url));
 // The account database, never $HOME: the app itself reads its home the same way.
@@ -36,54 +49,77 @@ const signDir = process.env.APPLEDEV_SIGNING_DIR || join(HOME, "Library", "Appli
 const kc = join(signDir, "appledev-signing.keychain-db");
 const FRAMEWORKS = ["-framework", "ApplicationServices", "-framework", "CoreFoundation"];
 
+// Apple's tools by absolute path (a bare name would be looked up on a PATH whose
+// first folder a same-user process can write), with a fresh environment.
+const SYS_ENV = { HOME, USER: userInfo().username, LANG: "en_US.UTF-8", PATH: "/usr/bin:/bin:/usr/sbin:/sbin" };
+const SECURITY = "/usr/bin/security", CODESIGN = "/usr/bin/codesign", CLANG = "/usr/bin/clang", GIT = "/usr/bin/git";
 const run = (cmd, args, opts = {}) => {
-  const r = spawnSync(cmd, args, { encoding: "utf8", ...opts });
+  const r = spawnSync(cmd, args, { encoding: "utf8", env: cmd.startsWith("/usr/") ? SYS_ENV : process.env, ...opts });
   if (r.status !== 0) throw new Error(`${cmd} ${args[0]} failed:\n${(r.stderr || r.stdout || "").trim()}`);
   return r;
 };
-const sec = (...a) => run("security", a);
+const sec = (...a) => run(SECURITY, a);
+
+/** `security` commands that carry the keychain password, sent on stdin to
+ *  `security -i` so the password is never in a process's arguments (any process
+ *  of this user can read those with `ps`). `security -i` exits 0 even when a
+ *  command fails; it reports "<command>: returned <code>" on stderr instead. */
+export function secureLine(args) {
+  for (const a of args) if (/["\\\n\r]/.test(a)) throw new Error(`security: refusing an argument with a quote, backslash or newline: ${a}`);
+  return args.map((a) => `"${a}"`).join(" ");
+}
+export function secInteractive(commands, { tool = SECURITY, env = SYS_ENV } = {}) {
+  const r = spawnSync(tool, ["-i"], { encoding: "utf8", env, input: commands.map(secureLine).join("\n") + "\n" });
+  const failed = /returned -?\d+/.test(r.stderr || "");
+  if (r.status !== 0 || failed) {
+    throw new Error(`security ${commands.map((c) => c[0]).join(", ")} failed:\n${(r.stderr || r.stdout || "").trim()}`);
+  }
+  return r;
+}
 
 const legacyPasswordFile = join(signDir, "password");
 const newPassword = () => randomBytes(24).toString("hex");
 const vaultPut = (pw) => run("wp-secret", ["put", VAULT_ID, "--stdin", "--no-lease", "--why",
   "appledev.app signing keychain password: re-signing needs the owner"], { input: pw });
 
+let knownPassword = null;   // the password of a keychain made by this run (already in the vault)
+
+/** A new identity: a new key, certificate, keychain and vault password. Built
+ *  beside the old keychain and moved into place only once the vault holds the
+ *  password, so a failure leaves the old one working. */
 function createIdentity() {
   mkdirSync(signDir, { recursive: true, mode: 0o700 });
   chmodSync(signDir, 0o700);
   const password = newPassword();
-  vaultPut(password);   // first: a failure here leaves nothing behind
   const tmp = mkdtempSync(join(signDir, ".new-"));
   try {
-    const cfg = join(tmp, "cfg");
+    const cfg = join(tmp, "cfg"), nk = join(tmp, "new.keychain-db");
     writeFileSync(cfg, `[req]\ndistinguished_name=dn\nx509_extensions=ext\nprompt=no\n[dn]\nCN=${CN}\n` +
       "[ext]\nbasicConstraints=critical,CA:false\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=critical,codeSigning\n");
     const key = join(tmp, "key.pem"), crt = join(tmp, "crt.pem"), p12 = join(tmp, "id.p12");
     // /usr/bin/openssl (LibreSSL): OpenSSL 3 writes a PKCS#12 `security import` cannot read.
     run("/usr/bin/openssl", ["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", key, "-out", crt, "-days", "36500", "-config", cfg]);
     run("/usr/bin/openssl", ["pkcs12", "-export", "-inkey", key, "-in", crt, "-out", p12, "-passout", "pass:appledev"]);
-    if (existsSync(kc)) unlinkSync(kc);
-    sec("create-keychain", "-p", password, kc);
-    sec("set-keychain-settings", "-t", "120", kc);   // and locked again after every build
-    sec("unlock-keychain", "-p", password, kc);
-    sec("import", p12, "-k", kc, "-P", "appledev", "-f", "pkcs12", "-T", "/usr/bin/codesign");
-    sec("set-key-partition-list", "-S", "apple-tool:,apple:", "-s", "-k", password, kc);
-    sec("lock-keychain", kc);
+    secInteractive([["create-keychain", "-p", password, nk]]);
+    sec("set-keychain-settings", "-t", "120", nk);   // and locked again after every build
+    secInteractive([["unlock-keychain", "-p", password, nk]]);
+    sec("import", p12, "-k", nk, "-P", "appledev", "-f", "pkcs12", "-T", CODESIGN);
+    secInteractive([["set-key-partition-list", "-S", "apple-tool:,apple:", "-s", "-k", password, nk]]);
+    sec("lock-keychain", nk);
+    vaultPut(password);
+    renameSync(nk, kc);
   } finally { rmSync(tmp, { recursive: true, force: true }); }
+  knownPassword = password;
 }
 
 // An older build kept the password in a file beside the keychain, readable by
-// every process of this user. Move the keychain to a new password held only in
-// the vault, then delete the file.
-function migrateLegacyPassword() {
-  const old = readFileSync(legacyPasswordFile, "utf8").trim();
-  const fresh = newPassword();
-  sec("set-keychain-password", "-o", old, "-p", fresh, kc);
-  try { vaultPut(fresh); }
-  catch (e) { sec("set-keychain-password", "-o", fresh, "-p", old, kc); throw e; }
+// every process of this user: that keychain and password may be copied already,
+// and a changed password does not undo a copy. Replace the identity.
+function retireLegacyPassword() {
+  createIdentity();
   unlinkSync(legacyPasswordFile);
-  console.log(`moved the signing password into the vault (${VAULT_ID}) and deleted ${legacyPasswordFile}`);
-  return fresh;
+  console.log(`replaced the signing identity (the old one's password was on disk); the password is in the vault (${VAULT_ID}), ${legacyPasswordFile} is deleted.\n` +
+    "Privacy grants given to an older appledev.app no longer apply: switch them on again for the new build.");
 }
 
 /** The certificate hash. Public: needs no password. */
@@ -99,40 +135,47 @@ function identity() {
   throw new Error("no signing identity");
 }
 
-let migrated = null;
 function signingPassword() {
-  if (migrated) return migrated;
-  if (existsSync(legacyPasswordFile)) return (migrated = migrateLegacyPassword());
-  const pw = (process.env.APPLEDEV_SIGNING_PASSWORD || "").trim();
-  if (!pw) {
+  if (knownPassword) return knownPassword;
+  if (!envPassword) {
     throw new Error("signing needs the keychain password from the vault (one fingerprint):\n" +
       `  wp-secret exec --why "rebuild appledev.app" --secret APPLEDEV_SIGNING_PASSWORD=${VAULT_ID} -- node appledev/build.mjs`);
   }
-  return pw;
+  return envPassword;
 }
 
 const keychains = () => sec("list-keychains", "-d", "user").stdout.split("\n").map((l) => l.trim().replace(/^"|"$/g, "")).filter(Boolean);
 
+/** The one entitlement: Apple events to Xcode and System Events (the hardened
+ *  runtime blocks them without it). Nothing that re-enables DYLD injection,
+ *  unsigned code or unvalidated libraries. */
+export const ENTITLEMENTS = `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>com.apple.security.automation.apple-events</key><true/>
+</dict></plist>
+`;
+
 /** codesign's arguments. `--options runtime` is the hardened runtime: without
  *  it dyld honours DYLD_INSERT_LIBRARIES in the app itself, which any process
- *  can set through `open --env`, and the injected code would hold the grants.
- *  No entitlement is added that would switch that protection off. */
-export function codesignArgs(cert, bundle) {
-  return ["--sign", cert, "--force", "--options", "runtime", "--identifier", BUNDLE_ID, bundle];
+ *  can set through `open --env`, and the injected code would hold the grants. */
+export function codesignArgs(cert, bundle, entitlements) {
+  return ["--sign", cert, "--force", "--options", "runtime", ...(entitlements ? ["--entitlements", entitlements] : []),
+    "--identifier", BUNDLE_ID, bundle];
 }
 
-function sign(bundle, cert) {
+function sign(bundle, cert, entitlements) {
   const pw = signingPassword();
   // codesign only finds identities through the search list: ours is on it just while signing.
   const listed = keychains();
   const added = !listed.includes(kc);
   if (added) sec("list-keychains", "-d", "user", "-s", ...listed, kc);
   try {
-    sec("unlock-keychain", "-p", pw, kc);
+    secInteractive([["unlock-keychain", "-p", pw, kc]]);
     sec("set-keychain-settings", "-t", "120", kc);   // if this process dies, it locks itself
-    run("codesign", codesignArgs(cert, bundle));
+    run(CODESIGN, codesignArgs(cert, bundle, entitlements));
   } finally {
-    spawnSync("security", ["lock-keychain", kc]);
+    spawnSync(SECURITY, ["lock-keychain", kc], { env: SYS_ENV });
     if (added) sec("list-keychains", "-d", "user", "-s", ...keychains().filter((k) => k !== kc));
   }
 }
@@ -155,49 +198,48 @@ const plist = (digest, signer) => `<?xml version="1.0" encoding="UTF-8"?>
 </dict></plist>
 `;
 
-const PMD_DIR = join(HOME, ".local", "share", "pymobiledevice3");
-
-/** The trees the app pins (the venv, the interpreter's install) and their digest,
- *  or null when pymobiledevice3 is not installed (the watch commands then refuse). */
-function pinPmd(tmp) {
-  if (!existsSync(join(PMD_DIR, "bin", "pymobiledevice3"))) return null;
-  const python = realpathSync(join(PMD_DIR, "bin", "python3"));
-  const roots = `${PMD_DIR}:${dirname(dirname(python))}`;
-  const tool = join(tmp, "digest");
-  run("clang", ["-O2", "-DAPPLEDEV_DIGEST_TOOL", "-o", tool, join(here, "appledev.c"), ...FRAMEWORKS]);
-  const digest = run(tool, [roots]).stdout.trim();
-  if (!/^[0-9a-f]{64}$/.test(digest)) throw new Error("could not hash pymobiledevice3");
-  return { roots, python, digest };
+/** Files under `dir` that git does not hold as committed (changed or untracked), or throws. */
+export function dirtyFiles(dir, git = GIT) {
+  const r = spawnSync(git, ["-C", dir, "status", "--porcelain", "--untracked-files=all", "--", "."], { encoding: "utf8", env: SYS_ENV });
+  if (r.status !== 0) throw new Error(`cannot tell whether ${dir} is committed (git: ${(r.stderr || "").trim()})`);
+  return r.stdout.split("\n").filter(Boolean);
 }
 
 function plistDigest() {
-  try { return execFileSync("/usr/bin/plutil", ["-extract", "AppleDevDigest", "raw", join(app, "Contents", "Info.plist")], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim(); }
+  try { return execFileSync("/usr/bin/plutil", ["-extract", "AppleDevDigest", "raw", join(app, "Contents", "Info.plist")], { encoding: "utf8", env: SYS_ENV, stdio: ["ignore", "pipe", "ignore"] }).trim(); }
   catch { return null; }
 }
 
 export function main() {
   if (process.platform !== "darwin") throw new Error("appledev.app is macOS only");
+  if (!process.argv.includes("--allow-dirty")) {
+    const dirty = dirtyFiles(here);
+    if (dirty.length) {
+      throw new Error(`appledev/ has changes that are not committed; a build signs whatever is on disk:\n  ${dirty.join("\n  ")}\n` +
+        "Commit them (after reading the diff), or pass --allow-dirty if you made them.");
+    }
+  }
   if (existsSync(app) && plistDigest() === null) throw new Error(`${app} exists and is not ours; move it away first`);
-  if (existsSync(kc) && existsSync(legacyPasswordFile)) signingPassword();   // retire the on-disk password now
+  if (existsSync(legacyPasswordFile)) retireLegacyPassword();
   const signer = identity();
   mkdirSync(appDir, { recursive: true });
   const tmp = mkdtempSync(join(appDir, ".appledev-app-"));
   try {
-    const pin = pinPmd(tmp);
     const digest = createHash("sha256").update(source).update(signer).update(plist("", ""))
-      .update(JSON.stringify(pin)).update("runtime").digest("hex");
+      .update(ENTITLEMENTS).update("runtime").digest("hex");
     if (plistDigest() === digest && !process.argv.includes("--force")) {
       console.log(`already up to date: ${app}`);
     } else {
       const staged = join(tmp, "appledev.app");
       mkdirSync(join(staged, "Contents", "MacOS"), { recursive: true });
-      const defs = pin ? [`-DPMD_ROOTS="${pin.roots}"`, `-DPMD_DIGEST="${pin.digest}"`, `-DPMD_PYTHON="${pin.python}"`] : [];
-      run("clang", ["-O2", "-Wall", ...defs, "-o", join(staged, "Contents", "MacOS", "appledev"), join(here, "appledev.c"), ...FRAMEWORKS]);
+      run(CLANG, ["-O2", "-Wall", "-o", join(staged, "Contents", "MacOS", "appledev"), join(here, "appledev.c"), ...FRAMEWORKS]);
       writeFileSync(join(staged, "Contents", "Info.plist"), plist(digest, signer));
-      sign(staged, signer);
+      const ents = join(tmp, "entitlements.plist");
+      writeFileSync(ents, ENTITLEMENTS);
+      sign(staged, signer, ents);
       if (existsSync(app)) renameSync(app, join(tmp, "old.app"));
       renameSync(staged, app);
-      console.log(`built: ${app}${pin ? "" : " (pymobiledevice3 not installed: watch commands will refuse)"}`);
+      console.log(`built: ${app}`);
     }
   } finally { rmSync(tmp, { recursive: true, force: true }); }
   // The CLI shim, self-contained.

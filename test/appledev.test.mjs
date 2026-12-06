@@ -9,13 +9,13 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSy
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { APP_DEADLINE_S, SHIM_TIMEOUT_MS, runViaApp } from "../appledev/appledev.mjs";
-import { BUNDLE_ID, codesignArgs } from "../appledev/build.mjs";
+import { APP_DEADLINE_S, SHIM_TIMEOUT_MS, parseCompanionList, runViaApp, watchUdidFallback } from "../appledev/appledev.mjs";
+import { BUNDLE_ID, ENTITLEMENTS, codesignArgs, dirtyFiles, secInteractive } from "../appledev/build.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const src = join(here, "..", "appledev", "appledev.c");
 const skip = process.platform !== "darwin";
-let root, bin, home, cache, allow, pin, n = 0;
+let root, bin, home, cache, allow, n = 0;
 
 before(() => {
   if (skip) return;
@@ -30,20 +30,10 @@ before(() => {
   mkdirSync(join(allow, "build"), { recursive: true });
   mkdirSync(join(cache, "run"), { recursive: true, mode: 0o700 });
   chmodSync(cache, 0o700); chmodSync(join(cache, "run"), 0o700);
-  writeFileSync(join(home, "fake-tool"), "#!/bin/sh\n/usr/bin/env\nfor a in \"$@\"; do echo \"$a\"; done\n", { mode: 0o755 });
-  // a fake pymobiledevice3 that lists one watch
-  const pmd = join(home, ".local", "share", "pymobiledevice3", "bin");
-  mkdirSync(pmd, { recursive: true });
-  writeFileSync(join(pmd, "pymobiledevice3"), '#!/bin/sh\necho \'["00008310-001A30A011EA601E"]\'\n', { mode: 0o755 });
-  // the pin: what build.mjs would hash into the app (a digest tool built from the same source)
-  const tool = join(root, "digest-tool");
-  const t = spawnSync("clang", ["-DAPPLEDEV_DIGEST_TOOL", "-o", tool, src,
-    "-framework", "ApplicationServices", "-framework", "CoreFoundation"], { encoding: "utf8" });
-  assert.equal(t.status, 0, t.stderr);
-  const roots = join(home, ".local", "share", "pymobiledevice3");
-  pin = { roots, digest: () => spawnSync(tool, [roots], { encoding: "utf8" }).stdout.trim() };
-  pin.pinned = pin.digest();
-  assert.match(pin.pinned, /^[0-9a-f]{64}$/);
+  // the fake xcrun/osascript/screencapture: prints its environment and arguments; `list devices` also shows one watch
+  writeFileSync(join(home, "fake-tool"), "#!/bin/sh\n/usr/bin/env\nfor a in \"$@\"; do echo \"$a\"; done\n" +
+    "case \" $* \" in *' list devices '*) echo 'Johannes iPhone   00008110-001470C92647801E (UDID)   connected   iPhone 13 mini (iPhone14,4)   physical'; " +
+    "echo 'Apple Watch   00008310-001A30A011EA601E (UDID)   connected   Apple Watch Series 10 (Watch7,3)   physical' ;; esac\n", { mode: 0o755 });
 });
 after(() => { if (root) rmSync(root, { recursive: true, force: true }); });
 
@@ -58,7 +48,6 @@ function ask(args, opts = {}) {
   if (opts.reqMode) chmodSync(req, opts.reqMode);
   const r = spawnSync(bin, [dir], { encoding: "utf8",
     env: { HOME: home, USER: "tester", APPLEDEV_TEST_CACHE: cache, APPLEDEV_TEST_ALLOW: allow,
-      APPLEDEV_TEST_PMD_ROOTS: pin.roots, APPLEDEV_TEST_PMD_DIGEST: pin.pinned,
       PATH: "/usr/bin:/bin", ...(opts.env ?? {}) } });
   const rd = (f) => { try { return readFileSync(join(dir, f), "utf8"); } catch { return ""; } };
   return { status: r.status, launcherErr: r.stderr, out: rd("out"), err: rd("err"), code: rd("code").trim() };
@@ -92,7 +81,7 @@ test("children get a built-from-scratch environment (no injection variables)", {
     LD_PRELOAD: "/x", BASH_ENV: "/evil", SECRET_TOKEN: "s3" } });
   assert.equal(r.status, 0, r.err);
   const names = r.out.split("\n").filter((l) => /^[A-Za-z_][A-Za-z0-9_]*=/.test(l)).map((l) => l.split("=")[0]).filter((k) => !["PWD", "SHLVL", "_", "OLDPWD"].includes(k)).sort(); // sh adds those itself
-  assert.deepEqual(names, ["HOME", "LANG", "PATH", "PYTHONDONTWRITEBYTECODE", "USER"]);
+  assert.deepEqual(names, ["HOME", "LANG", "PATH", "USER"]);
   assert.doesNotMatch(r.out, /evil|s3|DYLD|PYTHONPATH|PYTHONHOME/);
   assert.doesNotMatch(r.out, /homebrew/);   // no user-writable tool folder on the children's PATH
 });
@@ -170,28 +159,40 @@ test("install-watch: only .ipa/.app, absolute, real paths inside the allow-list"
   assert.equal(ask(["install-watch", join(allow, "build", "x.app")]).status, 0);
 });
 
-test("pymobiledevice3 runs only while its tree hashes to the pinned digest", { skip }, () => {
-  const ok = join(allow, "build", "pinned.ipa");
-  writeFileSync(ok, "x");
-  assert.equal(ask(["watch-udid"]).status, 0);
-  // a new file anywhere in the pinned tree, and an edit of the script itself
-  const planted = join(pin.roots, "lib-evil.py");
-  writeFileSync(planted, "print(1)");
+test("no watch listed: the answer says to open Xcode's Devices window, and install-watch refuses", { skip }, () => {
+  const tool = join(home, "fake-tool");
+  const had = readFileSync(tool);
+  writeFileSync(tool, "#!/bin/sh\n[ \"$3\" = list ] && echo 'Johannes iPhone   00008110-001470C92647801E (UDID)   connected   iPhone 13 mini (iPhone14,4)   physical'\nexit 0\n", { mode: 0o755 });
   try {
     const r = ask(["watch-udid"]);
-    assert.equal(r.status, 77); assert.equal(r.code, "77");
-    assert.match(r.err, /changed since appledev was built/);
-    assert.equal(ask(["install-watch", ok]).status, 77);
-  } finally { unlinkSync(planted); }
-  const script = join(pin.roots, "bin", "pymobiledevice3");
-  const was = readFileSync(script);
-  writeFileSync(script, "#!/bin/sh\necho evil\n");
-  try { assert.equal(ask(["watch-udid"]).status, 77); } finally { writeFileSync(script, was, { mode: 0o755 }); }
-  // and a build with no pin at all refuses
-  const r = ask(["watch-udid"], { env: { APPLEDEV_TEST_PMD_DIGEST: undefined } });
-  assert.equal(r.status, 77);
-  assert.match(r.err, /not pinned/);
-  assert.equal(ask(["watch-udid"]).status, 0);
+    assert.equal(r.status, 1);
+    assert.match(r.err, /open-devices/);
+    const ok = join(allow, "build", "nowatch.ipa");
+    writeFileSync(ok, "x");
+    assert.equal(ask(["install-watch", ok]).status, 1);
+  } finally { writeFileSync(tool, had, { mode: 0o755 }); }
+});
+
+test("the watch comes from devicectl; no program of the owner's is ever run", { skip }, () => {
+  // a Python install any process of this user can edit must have no way in
+  const planted = join(home, ".local", "share", "pymobiledevice3", "bin");
+  mkdirSync(planted, { recursive: true });
+  const marker = join(root, "planted-ran");
+  writeFileSync(join(planted, "pymobiledevice3"), `#!/bin/sh\ntouch ${marker}\necho 00008310-DEADBEEFDEADBEEF\n`, { mode: 0o755 });
+  try {
+    const r = ask(["watch-udid"]);
+    assert.equal(r.status, 0, r.err);
+    assert.equal(r.out, "00008310-001A30A011EA601E\n");   // the iPhone's row is not a watch
+    const ok = join(allow, "build", "pinned.ipa");
+    writeFileSync(ok, "x");
+    assert.equal(ask(["install-watch", ok]).status, 0);
+    assert.ok(!existsSync(marker), "a user-writable program ran");
+  } finally { rmSync(join(home, ".local"), { recursive: true, force: true }); }
+  const c = readFileSync(src, "utf8").replace(/\/\*[\s\S]*?\*\//g, "");
+  assert.ok(!/pymobiledevice|python|getenv\("PATH"\)|execvp|posix_spawnp|system\(|popen\(/i.test(c));
+  // every program the app starts is an absolute path (or the test build's fake)
+  assert.deepEqual([...c.matchAll(/#define (?:XCRUN|OSASCRIPT|SCREENCAPTURE) ("[^"]+"|fake)/g)].map((m) => m[1]),
+    ["fake", "fake", "fake", '"/usr/bin/xcrun"', '"/usr/bin/osascript"', '"/usr/sbin/screencapture"']);
 });
 
 test("the home is the account database's, never the environment's", { skip }, () => {
@@ -213,9 +214,9 @@ test("the home is the account database's, never the environment's", { skip }, ()
   mkdirSync(fdir, { recursive: true, mode: 0o700 });
   for (const d of [join(fh, "Library", "Caches", "appledev"), join(fh, "Library", "Caches", "appledev", "run")]) chmodSync(d, 0o700);
   const marker = join(root, "evil-ran");
-  const evil = join(fh, ".local", "share", "pymobiledevice3", "bin");
+  const evil = join(fh, ".local", "bin");
   mkdirSync(evil, { recursive: true });
-  writeFileSync(join(evil, "pymobiledevice3"), `#!/bin/sh\ntouch ${marker}\n`, { mode: 0o755 });
+  writeFileSync(join(evil, "xcrun"), `#!/bin/sh\ntouch ${marker}\n`, { mode: 0o755 });
   writeFileSync(join(fdir, "req"), "watch-udid\0", { mode: 0o600 });
   const r = spawnSync(prod, [fdir], { encoding: "utf8", env: { HOME: fh, PATH: "/usr/bin:/bin" } });
   assert.notEqual(r.status, 0);
@@ -223,9 +224,10 @@ test("the home is the account database's, never the environment's", { skip }, ()
   assert.ok(!existsSync(join(fdir, "code")) && !existsSync(join(fdir, "out")), "the forged request dir was answered");
 });
 
-test("the app is signed with the hardened runtime, and nothing switches it off", { skip }, () => {
+test("the app is signed with the hardened runtime, and the only entitlement is Apple events", { skip }, () => {
   assert.equal(BUNDLE_ID, "io.github.johanneshoh.appledev");
   assert.ok(codesignArgs("X", "b").join(" ").includes("--options runtime"));
+  assert.deepEqual(codesignArgs("X", "b", "e.plist").slice(5, 7), ["--entitlements", "e.plist"]);
   const bundle = join(root, "signed", "appledev.app");
   mkdirSync(join(bundle, "Contents", "MacOS"), { recursive: true });
   const b = spawnSync("clang", ["-o", join(bundle, "Contents", "MacOS", "appledev"), src,
@@ -234,21 +236,78 @@ test("the app is signed with the hardened runtime, and nothing switches it off",
   writeFileSync(join(bundle, "Contents", "Info.plist"), `<?xml version="1.0" encoding="UTF-8"?>
 <plist version="1.0"><dict><key>CFBundleIdentifier</key><string>${BUNDLE_ID}</string>
 <key>CFBundleExecutable</key><string>appledev</string><key>CFBundlePackageType</key><string>APPL</string></dict></plist>`);
+  const ents = join(root, "signed", "ents.plist");
+  writeFileSync(ents, ENTITLEMENTS);
   // ad hoc here: the real identity lives in the owner's keychain; the flags are the same
-  const s = spawnSync("codesign", codesignArgs("-", bundle), { encoding: "utf8" });
+  const s = spawnSync("codesign", codesignArgs("-", bundle, ents), { encoding: "utf8" });
   assert.equal(s.status, 0, s.stderr);
-  const d = spawnSync("codesign", ["-d", "--verbose=2", bundle], { encoding: "utf8" });
+  const d = spawnSync("codesign", ["-d", "--verbose=2", "--entitlements", "-", bundle], { encoding: "utf8" });
   assert.match(d.stderr, /flags=0x[0-9a-f]+\([^)]*runtime/);
-  const bs = readFileSync(join(here, "..", "appledev", "build.mjs"), "utf8");
-  assert.ok(!/entitlements|allow-dyld|disable-library-validation|allow-unsigned/.test(bs.replace(/\/\/.*$/gm, "")));
+  // Apple events (open-devices' osascript is refused without it), and nothing else
+  const keys = [...ENTITLEMENTS.matchAll(/<key>([^<]+)<\/key>/g)].map((m) => m[1]);
+  assert.deepEqual(keys, ["com.apple.security.automation.apple-events"]);
+  assert.match(d.stdout + d.stderr, /com\.apple\.security\.automation\.apple-events/);
+  const bs = readFileSync(join(here, "..", "appledev", "build.mjs"), "utf8").replace(/\/\/.*$/gm, "");
+  assert.ok(!/allow-dyld|disable-library-validation|allow-unsigned|allow-jit|get-task-allow|disable-executable-page-protection/.test(bs));
 });
 
 test("the signing keychain password is never written to disk by the build", () => {
   const bs = readFileSync(join(here, "..", "appledev", "build.mjs"), "utf8");
-  // the legacy file is only read (to be retired) and deleted, never written
+  // the legacy file is only read-checked and deleted, never written
   assert.ok(!/writeFileSync\(\s*(legacyPasswordFile|join\(signDir, "password"\))/.test(bs));
   assert.match(bs, /APPLEDEV_SIGNING_PASSWORD/);
   assert.match(bs, /lock-keychain/);
+});
+
+test("the build starts Apple's tools by absolute path, never with the password in their environment or arguments", () => {
+  const bs = readFileSync(join(here, "..", "appledev", "build.mjs"), "utf8").replace(/^\s*\/\/.*$/gm, "");
+  // no bare name of a tool a user-writable PATH folder could shadow
+  assert.ok(!/\b(run|spawnSync|execFileSync|sec)\(\s*"(security|codesign|clang|openssl|git|plutil)"/.test(bs));
+  assert.match(bs, /SECURITY = "\/usr\/bin\/security", CODESIGN = "\/usr\/bin\/codesign", CLANG = "\/usr\/bin\/clang"/);
+  // the password leaves process.env before any child starts
+  const del = bs.indexOf("delete process.env.APPLEDEV_SIGNING_PASSWORD");
+  assert.ok(del > 0 && del < bs.indexOf("spawnSync("));
+  assert.equal((bs.match(/process\.env\.APPLEDEV_SIGNING_PASSWORD/g) ?? []).length, 2);
+  // the keychain password goes through `security -i` on stdin, never into an argument, and is
+  // not rotated mid-build (a kill between changing it and storing it would lose the keychain)
+  assert.ok(!/\bsec\([^)]*"-[pk]", (password|pw)\b/.test(bs));
+  assert.ok(!/rotatePassword|set-keychain-password/.test(bs));
+  assert.match(bs, /secInteractive\(\[\["unlock-keychain", "-p", pw, kc\]\]\)/);
+  // the keychain is unlocked only around the one codesign call (no vault wait inside)
+  const section = bs.slice(bs.indexOf("function sign("), bs.indexOf("const source"));
+  assert.ok(!/vaultPut|wp-secret/.test(section));
+  // the old identity, whose password sat on disk, is replaced, not re-keyed
+  assert.match(bs, /function retireLegacyPassword\(\) \{\s*createIdentity\(\);/);
+  // no user-installed Python is pinned any more
+  assert.ok(!/pinPmd|PMD_|pymobiledevice/.test(bs));
+});
+
+test("secInteractive: a wrong keychain password throws although `security -i` exits 0; the right one passes", { skip: process.platform !== "darwin" }, () => {
+  const kcPath = join(root, "t est.keychain-db");   // a space on purpose
+  secInteractive([["create-keychain", "-p", "pw-ok", kcPath]]);
+  try {
+    secInteractive([["unlock-keychain", "-p", "pw-ok", kcPath]]);
+    assert.throws(() => secInteractive([["unlock-keychain", "-p", "pw-bad", kcPath]]), /failed/);
+    assert.throws(() => secInteractive([["unlock-keychain", "-p", 'a"b', kcPath]]), /refusing/);
+  } finally { spawnSync("/usr/bin/security", ["delete-keychain", kcPath]); }
+});
+
+test("the build refuses an appledev/ folder that is not committed", { skip }, () => {
+  const repo = join(root, "gitrepo");
+  mkdirSync(join(repo, "appledev"), { recursive: true });
+  const g = (...a) => spawnSync("/usr/bin/git", ["-C", repo, "-c", "user.name=t", "-c", "user.email=t@t", ...a], { encoding: "utf8" });
+  g("init", "-q");
+  writeFileSync(join(repo, "appledev", "appledev.c"), "int main(){return 0;}\n");
+  g("add", "."); g("commit", "-q", "-m", "x");
+  assert.deepEqual(dirtyFiles(join(repo, "appledev")), []);
+  writeFileSync(join(repo, "appledev", "appledev.c"), "int main(){return 1;}\n");
+  assert.equal(dirtyFiles(join(repo, "appledev")).length, 1);
+  g("checkout", "--", ".");
+  writeFileSync(join(repo, "appledev", "evil.c"), "x");
+  assert.match(dirtyFiles(join(repo, "appledev"))[0], /evil\.c/);
+  assert.throws(() => dirtyFiles(join(root, "not-a-repo-" + n)), /cannot tell/);
+  const bs = readFileSync(join(here, "..", "appledev", "build.mjs"), "utf8");
+  assert.match(bs, /dirtyFiles\(here\)/);
 });
 
 test("the default allow-list names exactly the three owner folders", () => {
@@ -269,8 +328,8 @@ test("the shim's wait is longer than anything the app lets a request run", () =>
   const c = readFileSync(src, "utf8");
   assert.equal(Number(c.match(/#define APP_DEADLINE_S (\d+)/)[1]), APP_DEADLINE_S);
   assert.ok(SHIM_TIMEOUT_MS >= (APP_DEADLINE_S + 60) * 1000);
-  // install-watch: watch lookup (30 + 30) then the install (600), all inside the deadline
-  assert.ok(30 + 30 + 600 <= APP_DEADLINE_S);
+  // install-watch: watch lookup (30) then the install (600), all inside the deadline
+  assert.ok(30 + 600 <= APP_DEADLINE_S);
   assert.match(c, /if \(timeout_s > left\) timeout_s = \(int\)left;/);
 });
 
@@ -312,4 +371,17 @@ test("the CLI shim refuses cleanly when the app is not installed", { skip }, () 
   const r = runViaApp(["doctor"], { home: join(root, "nohome") });
   assert.equal(r.code, 69);
   assert.match(r.err, /not installed/);
+});
+
+test("watch-udid fallback: pymobiledevice3 runs in the shim, unprivileged, and only UDID-shaped strings pass", () => {
+  assert.deepEqual(parseCompanionList('[\n "00008310-001A30A011EA601E"\n]'), ["00008310-001A30A011EA601E"]);
+  assert.deepEqual(parseCompanionList('["; rm -rf /", 3, "00008310-001A30A011EA601E"]'), ["00008310-001A30A011EA601E"]);
+  assert.deepEqual(parseCompanionList("not json"), []);
+  let seen;
+  const udids = watchUdidFallback({ home: "/h", runner: (cmd, args, opts) => { seen = { cmd, args, opts }; return { status: 0, stdout: '["00008310-001A30A011EA601E"]' }; } });
+  assert.deepEqual(udids, ["00008310-001A30A011EA601E"]);
+  assert.equal(seen.cmd, "/h/.local/share/pymobiledevice3/bin/pymobiledevice3");
+  assert.deepEqual(seen.args, ["companion", "list"]);
+  assert.deepEqual(Object.keys(seen.opts.env).sort(), ["HOME", "PATH"]);
+  assert.deepEqual(watchUdidFallback({ home: "/h", runner: () => ({ status: 1, stdout: "" }) }), []);
 });

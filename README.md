@@ -28,7 +28,8 @@ Install: add this directory to `~/.config/waterplane/plugin-paths.json`, then re
 Sessions run as launchd, tmux, claude, zsh, so macOS attributes Accessibility, Screen Recording and Local Network to tmux, and a grant there reaches every session. `appledev/` builds a small signed helper, `~/Applications/appledev.app`, that holds those three grants instead. It is started through LaunchServices (`open`), so macOS treats it as its own process; the `appledev` CLI shim hands it one command and returns stdout, stderr and the exit code. The pattern is ciqkit's `ciqkit.app`.
 
 ```
-node appledev/build.mjs        # builds, signs, installs the app and ~/.local/bin/appledev
+wp-secret exec --why "rebuild appledev.app" --secret APPLEDEV_SIGNING_PASSWORD=appledev-signing-password -- node appledev/build.mjs
+                               # builds, signs, installs the app and ~/.local/bin/appledev (signing takes the owner's fingerprint)
 appledev doctor                # which grants it has; never prompts, never opens System Settings
 ```
 
@@ -43,7 +44,7 @@ Fixed commands, nothing else (no shell, no AppleScript passthrough):
 | `shot xcode` | PNG of Xcode's frontmost window, under `~/Library/Caches/appledev/`; prints the path |
 | `doctor` | the three grants and where to switch on a missing one |
 
-The launcher gives every child a fresh environment (HOME, USER, PATH, LANG), so no `DYLD_*` or `PYTHON*` gets through, and it refuses a request directory or file others can read or write, and any symlink. It is signed with its own self-signed identity in `~/Library/Application Support/appledev/signing` (`APPLEDEV_SIGNING_DIR`), so the grants survive a rebuild. Nothing here edits System Settings or the TCC database.
+The launcher gives every child a fresh environment (HOME, USER, PATH, LANG), so no `DYLD_*` or `PYTHON*` gets through, and it refuses a request directory or file others can read or write, and any symlink. The app is signed with the hardened runtime (a `DYLD_INSERT_LIBRARIES` given to `open` is ignored), reads its home from the account database, not `$HOME`, and runs `pymobiledevice3` only while that install and its Python still hash to the digest pinned at build time (after `pip` upgrades it, rebuild). It is signed with its own self-signed identity in `~/Library/Application Support/appledev/signing` (`APPLEDEV_SIGNING_DIR`), so the grants survive a rebuild; the keychain password is in the vault (`appledev-signing-password`), not on disk, and the keychain is locked again after each build, so re-signing needs the owner. A refusal or crash writes an answer (or the shim gives up after 30 s with exit 75), and a request has one overall deadline of 700 s. Nothing here edits System Settings or the TCC database.
 
 Once, by hand: System Settings > Privacy & Security, then switch on `appledev` under Accessibility, Screen & System Audio Recording and Local Network. If it is not listed yet, add it with the + button (`~/Applications/appledev.app`). Run `appledev doctor` to check. The Local Network line in `doctor` sends one multicast packet, which is also what makes macOS list the app there.
 

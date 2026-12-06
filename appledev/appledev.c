@@ -245,29 +245,46 @@ static int c_watch_udid(void) {
 }
 
 static int c_open_devices(void) {
-  /* One fixed script, to the Xcode process only: click the Window menu's item
-   * whose name starts with "Devices" (Xcode 27 dropped the old chord). If there
-   * is none, print the Window menu so the next build can name it. Then print
-   * Xcode's window titles. No keystroke, no argument. */
+  /* One fixed script, to the Xcode process only, no keystroke, no argument:
+   * click the first item named "Devices…" or "Manage Run Destinations…" in the
+   * Window or Product menu or one submenu level below (Xcode 27 has no Window >
+   * Devices and Simulators). If none, print those menus. Then Xcode's windows. */
   char *a[] = {OSASCRIPT, (char *)"-e", (char *)"tell application \"Xcode\" to activate",
                (char *)"-e", (char *)"delay 0.7", (char *)"-e",
-               (char *)"tell application \"System Events\" to tell process \"Xcode\"\n"
-               "set m to menu 1 of menu bar item \"Window\" of menu bar 1\n"
-               "set found to \"\"\n"
-               "set names to name of every menu item of m\n"
+               (char *)"on wanted(n)\n"
+               "return (n starts with \"Devices\") or (n starts with \"Manage Run Destinations\")\n"
+               "end wanted\n"
+               "tell application \"System Events\" to tell process \"Xcode\"\n"
                "set shown to {}\n"
-               "repeat with i from 1 to count of names\n"
-               "set n to item i of names\n"
+               "repeat with top in {\"Window\", \"Product\"}\n"
+               "set m to menu 1 of menu bar item (top as text) of menu bar 1\n"
+               "repeat with it in (every menu item of m)\n"
+               "set n to name of it\n"
                "if n is not missing value then\n"
-               "set end of shown to n\n"
-               "if found is \"\" and n starts with \"Devices\" then set found to n\n"
+               "set end of shown to (top as text) & \" > \" & n\n"
+               "if my wanted(n) then\n"
+               "click it\n"
+               "delay 1.5\n"
+               "return \"clicked: \" & top & \" > \" & n\n"
+               "end if\n"
+               "try\n"
+               "repeat with sub in (every menu item of menu 1 of it)\n"
+               "set sn to name of sub\n"
+               "if sn is not missing value then\n"
+               "set end of shown to (top as text) & \" > \" & n & \" > \" & sn\n"
+               "if my wanted(sn) then\n"
+               "click sub\n"
+               "delay 1.5\n"
+               "return \"clicked: \" & top & \" > \" & n & \" > \" & sn\n"
+               "end if\n"
                "end if\n"
                "end repeat\n"
-               "if found is not \"\" then click menu item found of m\n"
-               "delay 1.5\n"
+               "end try\n"
+               "end if\n"
+               "end repeat\n"
+               "end repeat\n"
                "set AppleScript's text item delimiters to \" | \"\n"
-               "if found is \"\" then return \"no Devices item; Window menu: \" & (shown as text)\n"
-               "return \"clicked: \" & found & \"; windows: \" & ((name of every window) as text)\n"
+               "return \"no Devices item; menus: \" & (shown as text)\n"
                "end tell",
                0};
   return run(a, 0, 0, 30);

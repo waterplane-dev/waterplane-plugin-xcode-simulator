@@ -245,10 +245,26 @@ static int c_watch_udid(void) {
 }
 
 static int c_open_devices(void) {
-  /* The only keystroke this program can send: shift-command-2, to Xcode. */
+  /* One fixed script, to the Xcode process only: click the Window menu's item
+   * whose name starts with "Devices" (Xcode 27 dropped the old chord). If there
+   * is none, print the Window menu so the next build can name it. Then print
+   * Xcode's window titles. No keystroke, no argument. */
   char *a[] = {OSASCRIPT, (char *)"-e", (char *)"tell application \"Xcode\" to activate",
                (char *)"-e", (char *)"delay 0.7", (char *)"-e",
-               (char *)"tell application \"System Events\" to tell process \"Xcode\" to keystroke \"2\" using {command down, shift down}",
+               (char *)"tell application \"System Events\" to tell process \"Xcode\"\n"
+               "set m to menu 1 of menu bar item \"Window\" of menu bar 1\n"
+               "set found to \"\"\n"
+               "repeat with n in (name of every menu item of m)\n"
+               "if n is not missing value and (n as text) starts with \"Devices\" then\n"
+               "set found to (n as text)\n"
+               "click menu item found of m\n"
+               "exit repeat\n"
+               "end if\n"
+               "end repeat\n"
+               "delay 1.5\n"
+               "if found is \"\" then return \"no Devices item; Window menu: \" & ((name of every menu item of m) as text)\n"
+               "return \"clicked: \" & found & \"; windows: \" & ((name of every window) as text)\n"
+               "end tell",
                0};
   return run(a, 0, 0, 30);
 }

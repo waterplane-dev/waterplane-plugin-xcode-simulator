@@ -38,7 +38,7 @@ Fixed commands, nothing else (no shell, no AppleScript passthrough):
 | command | does |
 |---|---|
 | `watch-udid` | UDIDs of watches paired with the connected iPhone (`xcrun devicectl list devices`, physical watchOS only). Until Xcode has connected to the watch, devicectl lists none: then the shim, not the app, asks `pymobiledevice3 companion list` (`~/.local/share/pymobiledevice3`) with no grants |
-| `open-devices` | activates Xcode and sends one chord, shift-command-2, to the Xcode process only |
+| `open-devices` | activates Xcode and clicks the Window menu item starting with "Devices", inside the Xcode process only (no keystroke); prints what it clicked and Xcode window titles, or the Window menu if no such item exists |
 | `list-devices` | `xcrun devicectl list devices` |
 | `install-watch <path.ipa\|path.app>` | `devicectl device install app` to the one watch from `watch-udid`; the realpath must equal the given path (no symlinks) and sit under `~/dev/usmc/packages/app/ios/App/build/adhoc-serve/`, `~/dev/garmin/garmin-monorepo/apps/*/build/` or the same under `.claude/worktrees/*/` |
 | `shot xcode` | PNG of Xcode's frontmost window, under `~/Library/Caches/appledev/`; prints the path |

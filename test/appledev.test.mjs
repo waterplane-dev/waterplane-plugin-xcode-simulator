@@ -67,13 +67,13 @@ test("open-devices takes no argument, so no other app can be named", { skip }, (
   for (const a of ["Safari", "Terminal", "System Events"]) assert.equal(ask(["open-devices", a]).status, 64);
 });
 
-test("the only keystroke in the source is one fixed chord to the Xcode process", () => {
-  const c = readFileSync(src, "utf8");
-  const hits = c.match(/keystroke/g) ?? [];
-  // one in the AppleScript line, one in this explanatory comment
-  assert.equal((c.match(/\\"System Events\\" to tell process \\"Xcode\\" to keystroke \\"2\\" using \{command down, shift down\}/g) ?? []).length, 1);
-  assert.equal(c.split("\n").filter((l) => /keystroke/.test(l) && !/^\s*(\/\*|\*)/.test(l)).length, 1, `keystroke lines (${hits.length} mentions)`);
-  assert.ok(!/do shell script|run script|System Events\\" to (key code|click)/.test(c));
+test("open-devices sends no keystroke: one fixed menu click inside the Xcode process", () => {
+  const c = readFileSync(join(here, "..", "appledev", "appledev.c"), "utf8");
+  const code = c.split("\n").filter((l) => !/^\s*(\/\*|\*)/.test(l)).join("\n");
+  assert.ok(!/keystroke|key code/.test(code));
+  assert.equal((code.match(/tell process \\"Xcode\\"/g) ?? []).length, 1);
+  assert.ok(!/do shell script/.test(code));
+  assert.match(code, /starts with \\"Devices\\"/);
 });
 
 test("children get a built-from-scratch environment (no injection variables)", { skip }, () => {

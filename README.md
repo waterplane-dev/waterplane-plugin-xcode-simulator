@@ -22,3 +22,29 @@ Needs a Mac with Xcode (`xcrun simctl`). Nothing else.
 - `apiVersion` stays 2.13 so a 2.13 host loads it; choices (2.14), users and the two-tap confirm (2.15) are ignored by older hosts.
 
 Install: add this directory to `~/.config/waterplane/plugin-paths.json`, then restart waterplane (`npm run restart` in its checkout). Test: `npm test` (the manifest check needs a built waterplane checkout next to this one, or `WATERPLANE_REPO` pointing at it; without it that test skips).
+
+## appledev.app: macOS privacy grants for the watch and Xcode
+
+Sessions run as launchd, tmux, claude, zsh, so macOS attributes Accessibility, Screen Recording and Local Network to tmux, and a grant there reaches every session. `appledev/` builds a small signed helper, `~/Applications/appledev.app`, that holds those three grants instead. It is started through LaunchServices (`open`), so macOS treats it as its own process; the `appledev` CLI shim hands it one command and returns stdout, stderr and the exit code. The pattern is ciqkit's `ciqkit.app`.
+
+```
+node appledev/build.mjs        # builds, signs, installs the app and ~/.local/bin/appledev
+appledev doctor                # which grants it has; never prompts, never opens System Settings
+```
+
+Fixed commands, nothing else (no shell, no AppleScript passthrough):
+
+| command | does |
+|---|---|
+| `watch-udid` | UDIDs of watches paired with the connected iPhone (`pymobiledevice3 companion list`, bonjour as fallback) |
+| `open-devices` | activates Xcode and sends one chord, shift-command-2, to the Xcode process only |
+| `list-devices` | `xcrun devicectl list devices` |
+| `install-watch <path.ipa\|path.app>` | `devicectl device install app` to the one watch from `watch-udid`; the realpath must equal the given path (no symlinks) and sit under `~/dev/usmc/packages/app/ios/App/build/adhoc-serve/`, `~/dev/garmin/garmin-monorepo/apps/*/build/` or the same under `.claude/worktrees/*/` |
+| `shot xcode` | PNG of Xcode's frontmost window, under `~/Library/Caches/appledev/`; prints the path |
+| `doctor` | the three grants and where to switch on a missing one |
+
+The launcher gives every child a fresh environment (HOME, USER, PATH, LANG), so no `DYLD_*` or `PYTHON*` gets through, and it refuses a request directory or file others can read or write, and any symlink. It is signed with its own self-signed identity in `~/Library/Application Support/appledev/signing` (`APPLEDEV_SIGNING_DIR`), so the grants survive a rebuild. Nothing here edits System Settings or the TCC database.
+
+Once, by hand: System Settings > Privacy & Security, then switch on `appledev` under Accessibility, Screen & System Audio Recording and Local Network. If it is not listed yet, add it with the + button (`~/Applications/appledev.app`). Run `appledev doctor` to check. The Local Network line in `doctor` sends one multicast packet, which is also what makes macOS list the app there.
+
+Tests: `npm test` (the launcher is compiled with `-DAPPLEDEV_TEST`, tools faked).

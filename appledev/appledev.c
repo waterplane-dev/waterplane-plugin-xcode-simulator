@@ -346,6 +346,51 @@ static int c_shot(void) {
   return 0;
 }
 
+/* record-watch: film Xcode's Device Hub window (it mirrors the paired watch's
+ * screen live) for a whole number of seconds, via screencapture -v over the
+ * window's rectangle. Output: rec-watch-<time>.mov in the cache; prints the path. */
+static int c_record_watch(const char *arg) {
+  int secs = 0;
+  {
+    size_t n = strlen(arg);
+    int ok = n >= 1 && n <= 3 && arg[0] >= '1' && arg[0] <= '9';
+    for (size_t i = 1; ok && i < n; i++) ok = arg[i] >= '0' && arg[i] <= '9';
+    secs = ok ? atoi(arg) : 0;
+    if (secs < 1 || secs > REC_MAX_S) return fail(64, "record-watch: seconds must be a whole number from 1 to 600");
+  }
+  CFArrayRef list = CGWindowListCopyWindowInfo(
+      kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements, kCGNullWindowID);
+  if (!list) return fail(1, "record-watch: cannot list windows (Screen Recording missing?)");
+  CGRect best = CGRectZero;
+  for (CFIndex i = 0; i < CFArrayGetCount(list); i++) {
+    CFDictionaryRef w = CFArrayGetValueAtIndex(list, i);
+    char owner[64] = "";
+    CFStringRef o = CFDictionaryGetValue(w, kCGWindowOwnerName);
+    if (o) CFStringGetCString(o, owner, sizeof owner, kCFStringEncodingUTF8);
+    int layer = -1;
+    CFNumberRef l = CFDictionaryGetValue(w, kCGWindowLayer);
+    if (l) CFNumberGetValue(l, kCFNumberIntType, &layer);
+    CGRect b = CGRectZero;
+    CFDictionaryRef bd = CFDictionaryGetValue(w, kCGWindowBounds);
+    if (bd) CGRectMakeWithDictionaryRepresentation(bd, &b);
+    if (!strcmp(owner, "Device Hub") && layer == 0 && b.size.width * b.size.height > best.size.width * best.size.height)
+      best = b;
+  }
+  CFRelease(list);
+  if (best.size.width < 100 || best.size.height < 100)
+    return fail(1, "record-watch: no Device Hub window on screen (Xcode > Product > Destination > Manage Devices..., select the watch)");
+  char out[PATH_MAX], rect[96], vs[16];
+  snprintf(out, sizeof out, "%s/rec-watch-%ld.mov", cache, (long)time(0));
+  snprintf(rect, sizeof rect, "%d,%d,%d,%d", (int)best.origin.x, (int)best.origin.y,
+           (int)best.size.width, (int)best.size.height);
+  snprintf(vs, sizeof vs, "%d", secs);
+  char *a[] = {SCREENCAPTURE, (char *)"-x", (char *)"-v", (char *)"-V", vs, (char *)"-R", rect, out, 0};
+  int r = run(a, 0, 0, secs + 60);
+  if (r) return r;
+  puts(out);
+  return 0;
+}
+
 /* Local Network has no preflight call. A multicast send is refused with
  * EHOSTUNREACH ("No route to host") until the app is allowed. */
 static const char *local_network(void) {
@@ -405,8 +450,9 @@ static int dispatch(int argc, char **v) {
   if (!strcmp(c, "install-watch") && argc == 2) return c_install_watch(v[1]);
   if (!strcmp(c, "shot") && argc == 2 && !strcmp(v[1], "xcode")) return c_shot();
   if (!strcmp(c, "record-iphone") && argc == 2) return c_record_iphone(v[1]);
+  if (!strcmp(c, "record-watch") && argc == 2) return c_record_watch(v[1]);
   if (!strcmp(c, "doctor") && argc == 1) return c_doctor();
-  return fail(64, "unknown command or arguments (watch-udid, open-devices, list-devices, install-watch <path>, shot xcode, record-iphone <seconds>, doctor)");
+  return fail(64, "unknown command or arguments (watch-udid, open-devices, list-devices, install-watch <path>, shot xcode, record-iphone <seconds>, record-watch <seconds>, doctor)");
 }
 
 static int private_dir(const char *path, struct stat *st) {

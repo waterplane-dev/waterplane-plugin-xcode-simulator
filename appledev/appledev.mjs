@@ -109,7 +109,7 @@ function read(dir, name) {
 if (import.meta.url === `file://${process.argv[1]}` || process.argv[1]?.endsWith("/appledev")) {
   const args = process.argv.slice(2);
   if (!args.length) {
-    process.stderr.write("usage: appledev watch-udid | open-devices | list-devices | install-watch <path> | shot xcode | record-iphone <seconds> | doctor\n");
+    process.stderr.write("usage: appledev watch-udid | open-devices | list-devices | install-watch <path> | shot xcode | record-iphone <seconds> | record-watch <seconds> | doctor\n");
     process.exit(64);
   }
   let { out, err, code } = runViaApp(args);

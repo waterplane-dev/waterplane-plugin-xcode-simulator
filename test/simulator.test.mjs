@@ -4,7 +4,7 @@ import { mkdirSync, mkdtempSync, readdirSync, writeFileSync, readFileSync, rmSyn
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
-  bootedSeconds, deviceUsers, failure, formatRunning, isUdid, listBooted, loadPick, makeRun, parseBooted, parseEtime, parsePs,
+  bootedSeconds, deviceUsers, failure, formatRunning, isDeviceId, isUdid, listBooted, loadPick, makeRun, parseBooted, parseDevices, parseEtime, parsePs,
   pickUdid, readTile, resolveXcrun, RunFailed, runtimeName, savePick, shutdownShown, sweepFrames, USERS_MAX,
 } from "../simulator.mjs";
 
@@ -21,6 +21,23 @@ const listing = (...devs) => JSON.stringify({
 });
 const phone = { os: "ios", udid: PHONE, name: "iPhone 18 Pro", state: "Booted", deviceTypeIdentifier: "com.apple.CoreSimulator.SimDeviceType.iPhone-18-Pro" };
 const watch = { os: "watch", udid: WATCH, name: "Apple Watch Series 12 (46mm)", state: "Booted", deviceTypeIdentifier: "com.apple.CoreSimulator.SimDeviceType.Apple-Watch-Series-12-46mm" };
+/** Real devices, shaped like `xcrun devicectl list devices -q -j -` (devicectl 651, Xcode 27). */
+const IPHONE = "00008110-001470C92647801E";
+const AWATCH = "00008310-001A30A011EA601E";
+const real = (udid, name, platform, deviceType, marketingName, { state = "connected", reality = "physical", version = "27.2.1" } = {}) => ({
+  identifier: "57BE5072-A2AC-5F19-8E64-45B118D43066",
+  deviceProperties: { name, osVersionNumber: version },
+  hardwareProperties: { udid, platform, reality },
+  properties: {
+    connection: { state, transportType: "wired" },
+    hardware: { udid, platform, reality, deviceType, marketingName },
+    software: { osVersionNumber: { stringValue: version } },
+    state: { bootState: "booted", name },
+  },
+});
+const iphone = real(IPHONE, "Johannes’s iPhone", "iOS", "iPhone", "iPhone 13 mini");
+const awatch = real(AWATCH, "Johannes’s Apple Watch", "watchOS", "appleWatch", "Apple Watch Series 10");
+const devlist = (...devs) => JSON.stringify({ info: { outcome: "success" }, result: { devices: devs } });
 const ipad = { os: "ios", udid: IPAD, name: "iPad Pro 13-inch (M5)", state: "Booted", deviceTypeIdentifier: "com.apple.CoreSimulator.SimDeviceType.iPad-Pro-13-inch-M5" };
 
 test("runtime names: iOS, iPadOS on an iPad, watchOS; null for a key of another shape", () => {
@@ -106,13 +123,15 @@ const PNG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3
 const JPG = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 9]);
 
 /** A fake run: answers by the command, and records every call. `shots` writes nothing on disk: readFile is faked too. */
-function fake({ list = listing(phone), ps = "", shot = true, sips = true, shutdown = "" } = {}) {
+function fake({ list = listing(phone), devices = devlist(), ps = "", shot = true, devShot = true, sips = true, shutdown = "" } = {}) {
   const calls = [];
   const files = new Map();
   const run = async (file, args) => {
     calls.push([file, ...args]);
     if (file === "/bin/ps") return args[1].includes("command") ? ps : "";
     if (file === "/usr/bin/sips") { if (!sips) return new RunFailed("exited with 1"); files.set(args.at(-1), JPG); return ""; }
+    if (args[0] === "devicectl" && args[1] === "list") return devices;
+    if (args[0] === "devicectl" && args[2] === "capture") { if (devShot !== true) return devShot; files.set(args.at(-1), PNG); return ""; }
     if (args[1] === "list") return list;
     if (args[1] === "io") { if (shot !== true) return shot; files.set(args.at(-1), PNG); return ""; }
     if (args[1] === "shutdown") return shutdown;
@@ -172,7 +191,7 @@ test("two booted with one name say their runtime on the chip", async () => {
 
 test("nothing booted, simctl failing, no xcrun, not a Mac: a sentence each, and a failure is a warning that keeps the pick", async () => {
   const none = await readTile({ ...fake({ list: listing() }), dataDir: "/nonexistent" });
-  assert.equal(none.reading.note, "No Xcode simulator is booted.");
+  assert.equal(none.reading.note, "No Xcode simulator is booted and no device is connected.");
   assert.equal(none.status.tone, "ok");
   assert.equal(none.shown, null);
   const deaf = await readTile({ ...fake({ list: new RunFailed("timed out after 4 s") }), picked: PHONE });
@@ -259,7 +278,8 @@ test("a reading has one overall deadline: each call gets what is left, none once
   const dataDir = mkdtempSync(join(tmpdir(), "xs-dl-"));
   try {
     const r = await readTile({ settings: {}, dataDir, ...f, run, tick: () => t });
-    assert.deepEqual(limits, [4000, 4000, 2000]);
+    // simctl list, devicectl list (its own 2 s cap), then ps with what is left.
+    assert.deepEqual(limits, [4000, 2000, 2000]);
     assert.ok(t <= 9000);
     assert.ok(r.reading.note, "the screenshot step ran out of time and says so");
   } finally { rmSync(dataDir, { recursive: true, force: true }); }
@@ -274,4 +294,79 @@ test("sweepFrames removes frame-* folders a crash left, and only those", () => {
     assert.deepEqual(readdirSync(dir).sort(), ["keep", "pick.json"]);
     sweepFrames(join(dir, "missing"));
   } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("real devices: connected physical ones only, with name, OS and model; null for text that is not the listing", () => {
+  const text = devlist(iphone, awatch,
+    real("00008101-000A1B2C3D4E5F60", "Old iPhone", "iOS", "iPhone", "iPhone 12", { state: "disconnected" }),
+    real(WATCH, "Apple Watch SE 3 (40mm)", "watchOS", "appleWatch", "Apple Watch SE 3 (40mm)", { reality: "simulated" }),
+    real("00008027-0012", "short id", "iOS", "iPad", "iPad"),
+    real("00008027-0012345678901234", "Kitchen iPad", "iOS", "iPad", "iPad Air"));
+  assert.deepEqual(parseDevices(text), [
+    { udid: IPHONE, name: "Johannes’s iPhone", runtime: "iOS 27.2.1", model: "iPhone 13 mini", physical: true },
+    { udid: AWATCH, name: "Johannes’s Apple Watch", runtime: "watchOS 27.2.1", model: "Apple Watch Series 10", physical: true },
+    { udid: "00008027-0012345678901234", name: "Kitchen iPad", runtime: "iPadOS 27.2.1", model: "iPad Air", physical: true },
+  ]);
+  // Only the deprecated fields (an older devicectl): still read.
+  const { properties, ...old } = iphone;
+  assert.deepEqual(parseDevices(devlist({ ...old, connectionProperties: { tunnelState: "connected" } }))[0].runtime, "iOS 27.2.1");
+  assert.equal(parseDevices("Usage: devicectl"), null);
+  assert.equal(parseDevices(listing(phone)), null);
+  assert.ok(isDeviceId(IPHONE) && isDeviceId(PHONE) && isDeviceId("a".repeat(40).toUpperCase()));
+  assert.ok(!isDeviceId("booted") && !isDeviceId(IPHONE.toLowerCase()));
+});
+
+test("a simulator and two real devices: a chip each; a real device's reading is devicectl's own screenshot of it", async () => {
+  const f = fake({ list: listing(phone), devices: devlist(iphone, awatch) });
+  const dataDir = mkdtempSync(join(tmpdir(), "xs-dev-"));
+  try {
+    const r = await readTile({ ...f, dataDir, picked: AWATCH });
+    assert.deepEqual(r.reading.choices, [
+      { id: IPHONE, label: "Johannes’s iPhone" }, { id: AWATCH, label: "Johannes’s Apple Watch" }, { id: PHONE, label: "iPhone 18 Pro" },
+    ]);
+    assert.equal(r.reading.chosen, AWATCH);
+    assert.deepEqual(r.reading.lines, [{ text: "watchOS 27.2.1" }, { text: "Apple Watch Series 10 · real device" }]);
+    assert.equal(r.reading.frame.mime, "image/jpeg");
+    assert.deepEqual(r.shown, { udid: AWATCH, name: "Johannes’s Apple Watch", physical: true });
+    assert.equal(r.status.text, "Showing Johannes’s Apple Watch · watchOS 27.2.1.");
+    const cap = f.calls.find((c) => c[2] === "device");
+    assert.deepEqual(cap.slice(0, 8), ["/usr/bin/xcrun", "devicectl", "device", "capture", "screenshot", "-q", "--device", AWATCH]);
+    assert.ok(!f.calls.some((c) => c[2] === "io"), "no simctl screenshot for a real device");
+    assert.deepEqual(readdirSync(dataDir), []);
+    for (const c of f.calls) assert.ok(!c.includes("reboot") && !c.includes("install") && !c.includes("process"), c.join(" "));
+
+    // Without a pick the first simulator is shown, as before; a full row of simulators keeps the devices' chips.
+    assert.equal((await readTile({ ...f, dataDir })).reading.chosen, PHONE);
+    const nine = Array.from({ length: 9 }, (_, i) => ({ ...phone, udid: PHONE.slice(0, -1) + i, name: `iPhone ${i}` }));
+    const full = await readTile({ ...fake({ list: listing(...nine), devices: devlist(iphone, awatch) }), dataDir });
+    assert.equal(full.reading.choices.length, 8);
+    assert.deepEqual(full.reading.choices.slice(0, 2).map((c) => c.id), [IPHONE, AWATCH]);
+
+    const bad = await readTile({ ...fake({ list: listing(), devices: devlist(iphone), devShot: new RunFailed("exited with 1: device locked") }), dataDir });
+    assert.equal(bad.reading.note, "The device's screen could not be read (devicectl: exited with 1: device locked).");
+    assert.deepEqual(bad.reading.lines, [{ text: "Johannes’s iPhone · iOS 27.2.1" }, { text: "iPhone 13 mini · real device" }]);
+  } finally { rmSync(dataDir, { recursive: true, force: true }); }
+});
+
+test("a devicectl that does not answer leaves the real devices out and the simulators as they were", async () => {
+  for (const devices of [new RunFailed("timed out after 2 s"), "Usage: devicectl"]) {
+    const l = await listBooted({ ...fake({ list: listing(phone), devices }) });
+    assert.deepEqual(l.booted.map((d) => d.udid), [PHONE]);
+  }
+});
+
+test("shutdown never touches a real device: shown, picked or set, it says so and runs nothing", async () => {
+  let f = fake({ list: listing(phone), devices: devlist(iphone) });
+  let r = await shutdownShown({ ...f, shown: { udid: IPHONE, name: "Johannes’s iPhone", physical: true } });
+  assert.deepEqual(r, { ok: false, message: "Johannes’s iPhone is a real device: this button shuts down simulators only. Nothing was changed." });
+  r = await shutdownShown({ ...f, picked: IPHONE });
+  assert.equal(r.ok, false);
+  r = await shutdownShown({ ...f, settings: { udid: IPHONE } });
+  assert.match(r.message, /is a real device/);
+  assert.ok(!f.calls.some((c) => c.includes("shutdown")));
+  // No pick: the only booted simulator, a connected device beside it notwithstanding.
+  r = await shutdownShown({ ...f });
+  assert.equal(r.message, "Shut down iPhone 18 Pro · iOS 27.0.");
+  r = await shutdownShown({ ...fake({ list: listing(), devices: devlist(iphone) }) });
+  assert.equal(r.message, "No Xcode simulator is booted, so there is nothing to shut down.");
 });

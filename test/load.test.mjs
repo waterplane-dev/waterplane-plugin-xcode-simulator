@@ -53,5 +53,7 @@ test("activate() registers one tile titled Xcode simulator with the shutdown but
     await tiles[0].choose("E9E71011-1D86-4E5E-AB59-FA01C0C4E4A8");
     assert.deepEqual(JSON.parse(readFileSync(join(dataDir, "chosen.json"), "utf8")), { udid: "E9E71011-1D86-4E5E-AB59-FA01C0C4E4A8" });
     await assert.rejects(tiles[0].choose("booted"), /is not a simulator/);
+    await tiles[0].choose("all");
+    assert.deepEqual(JSON.parse(readFileSync(join(dataDir, "chosen.json"), "utf8")), { udid: "all" });
   } finally { rmSync(dataDir, { recursive: true, force: true }); }
 });

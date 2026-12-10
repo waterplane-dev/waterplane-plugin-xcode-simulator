@@ -5,6 +5,7 @@
 import { execFile } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { basename, join, posix } from "node:path";
+import { composeGrid, parseBmp, writeBmp } from "./grid.mjs";
 
 export const FRAME_MAX = 2_000_000;
 /** One call's limit. */
@@ -49,6 +50,17 @@ const DEVICE_UDID_RE = /^(?:[0-9A-F]{8}-[0-9A-F]{16}|[0-9A-F]{40})$/;
 /** Whether `id` is anything the tile could offer: a simulator's UDID or a real device's. */
 export function isDeviceId(id) {
   return isUdid(id) || (typeof id === "string" && DEVICE_UDID_RE.test(id));
+}
+
+/** The chip that shows every simulator and device at once, in one grid picture. */
+export const ALL = "all";
+export const ALL_LABEL = "All at once";
+/** At most this many screens go into the grid. */
+export const GRID_MAX = 12;
+
+/** Whether `id` is a pick the tile could hand over: a device, or "All at once". */
+export function isPickId(id) {
+  return id === ALL || isDeviceId(id);
 }
 
 /**
@@ -221,7 +233,7 @@ export function loadPick(dataDir, readFile = readFileSync) {
   if (!dataDir) return null;
   try {
     const v = JSON.parse(String(readFile(join(dataDir, PICK_FILE), "utf8")))?.udid;
-    return isDeviceId(v) ? v : null;
+    return isPickId(v) ? v : null;
   } catch { return null; }
 }
 
@@ -359,6 +371,55 @@ async function shoot({ xcrun, dev, dataDir, run, readFile, now }) {
 }
 
 /**
+ * One screen as a grid cell: { img } (`parseBmp`'s, at most `side` px on its longer side) or { why }. Takes the
+ * picture into `dir` (this reading's own folder) under the index `k`.
+ */
+async function shootCell({ xcrun, dev, dir, k, run, readFile, side }) {
+  const pngP = join(dir, `cell-${k}.png`), bmpP = join(dir, `cell-${k}.bmp`);
+  const said = dev.physical
+    ? await run(xcrun, ["devicectl", "device", "capture", "screenshot", "-q", "--device", dev.udid, "--destination", pngP], { timeoutMs: DEVICE_SHOT_MS })
+    : await run(xcrun, ["simctl", "io", dev.udid, "screenshot", "--type=png", pngP]);
+  const why = failure(said);
+  if (why !== null) return { why: why || "no picture" };
+  if (failure(await run(SIPS, ["-Z", String(side), "-s", "format", "bmp", pngP, "--out", bmpP])) !== null) return { why: "sips could not convert it" };
+  let img = null;
+  try { img = parseBmp(readFile(bmpP)); } catch { img = null; }
+  return img ? { img } : { why: "not a picture" };
+}
+
+/**
+ * Every screen in one picture ("All at once"): the screenshots are taken side by side (in parallel, under the one
+ * reading's deadline), laid out left to right in `devs`' order, an unreadable one as a grey cell. { frame, failed }
+ * (`failed`: the names that could not be read) or { note }.
+ */
+async function shootAll({ xcrun, devs, dataDir, run, readFile, now }) {
+  if (!dataDir) return { note: "The plugin has no folder to take the pictures in." };
+  let dir = null;
+  try {
+    mkdirSync(dataDir, { recursive: true });
+    dir = mkdtempSync(join(dataDir, "frame-"));
+    const side = devs.length > 4 ? 400 : 600;
+    const cells = await Promise.all(devs.map((dev, k) => shootCell({ xcrun, dev, dir, k, run, readFile, side })));
+    const grid = composeGrid(cells.map((c) => c.img ?? null));
+    if (!grid) return { note: "None of the screens could be read." };
+    const bmpP = join(dir, "grid.bmp"), jpgP = join(dir, "grid.jpg");
+    writeFileSync(bmpP, writeBmp(grid));
+    let bytes = null;
+    if (failure(await run(SIPS, ["-Z", "1400", "-s", "format", "jpeg", "-s", "formatOptions", "70", bmpP, "--out", jpgP])) === null) {
+      try { bytes = readFile(jpgP); } catch { bytes = null; }
+    }
+    if (!bytes) return { note: "The screens could not be put together into one picture." };
+    if (bytes.length > FRAME_MAX) return { note: "The screens together are too large to show here." };
+    const failed = devs.filter((_, k) => !cells[k].img).map((d) => d.name);
+    return { frame: { mime: "image/jpeg", bytes: new Uint8Array(bytes), capturedAt: now }, failed };
+  } catch {
+    return { note: "The screens could not be read." };
+  } finally {
+    if (dir) rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+/**
  * One reading. `picked` is the UDID a person chose on the tile; `pickGone` says the listing answered without
  * it (forget it). `shown` is the simulator the reading shows ({ udid, name }), or null: what the shut-down
  * button acts on. Ordinary states (no Xcode, nothing booted) answer with a note, never throw. Never boots.
@@ -372,14 +433,26 @@ export async function readTile({ settings = {}, dataDir, picked = null, run: pla
   }
   const { xcrun, booted } = list;
   const udids = booted.map((d) => d.udid);
-  const pickGone = !!picked && !udids.includes(picked);
+  // "All at once" is never gone: with fewer than two to show it waits, showing the one there is.
+  const pickGone = !!picked && picked !== ALL && !udids.includes(picked);
   const wanted = String(settings.udid ?? "").trim().toUpperCase();
-  const udid = pickUdid({ udids, picked: pickGone ? null : picked, wanted });
+  const udid = pickUdid({ udids, picked: pickGone || picked === ALL ? null : picked, wanted });
   // A chip per connected device and booted simulator, by name, the devices first so a row full of simulators
   // never hides them; two with one name (iOS 26 and 27) also say their runtime.
-  const offered = [...booted.filter((d) => d.physical), ...booted.filter((d) => !d.physical)].slice(0, CHOICES_MAX);
-  const dup = (d) => offered.filter((o) => o.name === d.name).length > 1;
-  const choices = booted.length >= 2 ? offered.map((d) => ({ id: d.udid, label: dup(d) ? titleOf(d) : d.name })) : null;
+  // "All at once" goes first and takes one of the chips.
+  const ordered = [...booted.filter((d) => d.physical), ...booted.filter((d) => !d.physical)];
+  const offered = ordered.slice(0, CHOICES_MAX - 1);
+  const dup = (d) => ordered.filter((o) => o.name === d.name).length > 1;
+  const choices = booted.length >= 2 ? [{ id: ALL, label: ALL_LABEL }, ...offered.map((d) => ({ id: d.udid, label: dup(d) ? titleOf(d) : d.name }))] : null;
+  if (choices && picked === ALL) {
+    const devs = ordered.slice(0, GRID_MAX);
+    const { frame = null, note, failed = [] } = await shootAll({ xcrun, devs, dataDir, run, readFile, now });
+    const lines = [{ text: `${devs.length} screens, in the order of the chips${ordered.length > devs.length ? ` (the first ${devs.length} of ${ordered.length})` : ""}` }];
+    if (failed.length) lines.push({ text: `Not read: ${failed.join(", ")}`, tone: "warn" });
+    const out = { lines, frame, choices, chosen: ALL };
+    if (note) out.note = note;
+    return { reading: out, status: note ? { tone: "warn", text: note } : { tone: "ok", text: `Showing ${devs.length} screens at once.` }, pickGone: false, shown: { all: true } };
+  }
   if (!udid) {
     const note = wanted ? `${wanted} is not booted or connected.` : "No Xcode simulator is booted and no device is connected.";
     return { reading: { lines: [], frame: null, note, ...(choices ? { choices } : {}) }, status: { tone: "ok", text: note }, pickGone, shown: null };
@@ -417,6 +490,7 @@ export async function shutdownShown({ settings = {}, shown = undefined, picked =
   const sims = booted.filter((d) => !d.physical);
   const realDevice = (name) => ({ ok: false, message: `${name} is a real device: this button shuts down simulators only. Nothing was changed.` });
   if (shown?.physical) return realDevice(shown.name ?? shown.udid);
+  if (shown?.all) return { ok: false, message: "The tile shows all screens at once. Nothing was shut down: tap the one to shut down, then try again." };
   if (shown === null) return { ok: false, message: "The tile showed no simulator when it was last read. Nothing was shut down: refresh the tile and try again." };
   if (!sims.length) return { ok: true, message: "No Xcode simulator is booted, so there is nothing to shut down." };
   let udid;

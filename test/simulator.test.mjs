@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   bootedSeconds, deviceUsers, failure, formatRunning, isDeviceId, isUdid, listBooted, loadPick, makeRun, parseBooted, parseDevices, parseEtime, parsePs,
-  pickUdid, readTile, resolveXcrun, RunFailed, runtimeName, savePick, shutdownShown, sweepFrames, USERS_MAX,
+  ALL, pickUdid, readTile, resolveXcrun, RunFailed, runtimeName, savePick, shutdownShown, sweepFrames, USERS_MAX,
 } from "../simulator.mjs";
 
 const PHONE = "E9E71011-1D86-4E5E-AB59-FA01C0C4E4A8";
@@ -121,6 +121,15 @@ test("pick: tile pick while booted, else the setting, else the first; the button
 
 const PNG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3]);
 const JPG = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 9]);
+/** A 2×1 BMP as sips writes one: 32-bit BI_BITFIELDS, V5 header, top-down. Left pixel red, right blue. */
+const BMP = (() => {
+  const b = Buffer.alloc(138 + 8);
+  b.write("BM", 0, "latin1"); b.writeUInt32LE(b.length, 2); b.writeUInt32LE(138, 10); b.writeUInt32LE(124, 14);
+  b.writeInt32LE(2, 18); b.writeInt32LE(-1, 22); b.writeUInt16LE(1, 26); b.writeUInt16LE(32, 28); b.writeUInt32LE(3, 30);
+  b.writeUInt32LE(0x00ff0000, 54); b.writeUInt32LE(0x0000ff00, 58); b.writeUInt32LE(0x000000ff, 62); b.writeUInt32LE(0xff000000, 66);
+  b.writeUInt32LE(0xffff0000, 138); b.writeUInt32LE(0xff0000ff, 142);
+  return b;
+})();
 
 /** A fake run: answers by the command, and records every call. `shots` writes nothing on disk: readFile is faked too. */
 function fake({ list = listing(phone), devices = devlist(), ps = "", shot = true, devShot = true, sips = true, shutdown = "" } = {}) {
@@ -129,7 +138,7 @@ function fake({ list = listing(phone), devices = devlist(), ps = "", shot = true
   const run = async (file, args) => {
     calls.push([file, ...args]);
     if (file === "/bin/ps") return args[1].includes("command") ? ps : "";
-    if (file === "/usr/bin/sips") { if (!sips) return new RunFailed("exited with 1"); files.set(args.at(-1), JPG); return ""; }
+    if (file === "/usr/bin/sips") { if (!sips) return new RunFailed("exited with 1"); files.set(args.at(-1), args.includes("bmp") ? BMP : JPG); return ""; }
     if (args[0] === "devicectl" && args[1] === "list") return devices;
     if (args[0] === "devicectl" && args[2] === "capture") { if (devShot !== true) return devShot; files.set(args.at(-1), PNG); return ""; }
     if (args[1] === "list") return list;
@@ -167,7 +176,7 @@ test("iPhone + Watch booted: a chip each, the pick wins, the head is the runtime
   const dataDir = mkdtempSync(join(tmpdir(), "xs-read-"));
   try {
     const r = await readTile({ ...f, dataDir, picked: PHONE });
-    assert.deepEqual(r.reading.choices, [{ id: WATCH, label: "Apple Watch Series 12 (46mm)" }, { id: PHONE, label: "iPhone 18 Pro" }]);
+    assert.deepEqual(r.reading.choices, [{ id: ALL, label: "All at once" }, { id: WATCH, label: "Apple Watch Series 12 (46mm)" }, { id: PHONE, label: "iPhone 18 Pro" }]);
     assert.equal(r.reading.chosen, PHONE);
     assert.deepEqual(r.reading.lines, [{ text: "iOS 27.0" }]);
     const r2 = await readTile({ ...f, dataDir, picked: IPAD });
@@ -185,7 +194,7 @@ test("two booted with one name say their runtime on the chip", async () => {
   const dataDir = mkdtempSync(join(tmpdir(), "xs-read-"));
   try {
     const r = await readTile({ ...f, dataDir });
-    assert.deepEqual(r.reading.choices.map((c) => c.label), ["iPhone 18 Pro · iOS 26.2", "iPhone 18 Pro · iOS 27.0"]);
+    assert.deepEqual(r.reading.choices.map((c) => c.label), ["All at once", "iPhone 18 Pro · iOS 26.2", "iPhone 18 Pro · iOS 27.0"]);
   } finally { rmSync(dataDir, { recursive: true, force: true }); }
 });
 
@@ -322,7 +331,7 @@ test("a simulator and two real devices: a chip each; a real device's reading is 
   try {
     const r = await readTile({ ...f, dataDir, picked: AWATCH });
     assert.deepEqual(r.reading.choices, [
-      { id: IPHONE, label: "Johannes’s iPhone" }, { id: AWATCH, label: "Johannes’s Apple Watch" }, { id: PHONE, label: "iPhone 18 Pro" },
+      { id: ALL, label: "All at once" }, { id: IPHONE, label: "Johannes’s iPhone" }, { id: AWATCH, label: "Johannes’s Apple Watch" }, { id: PHONE, label: "iPhone 18 Pro" },
     ]);
     assert.equal(r.reading.chosen, AWATCH);
     assert.deepEqual(r.reading.lines, [{ text: "watchOS 27.2.1" }, { text: "Apple Watch Series 10 · real device" }]);
@@ -340,7 +349,7 @@ test("a simulator and two real devices: a chip each; a real device's reading is 
     const nine = Array.from({ length: 9 }, (_, i) => ({ ...phone, udid: PHONE.slice(0, -1) + i, name: `iPhone ${i}` }));
     const full = await readTile({ ...fake({ list: listing(...nine), devices: devlist(iphone, awatch) }), dataDir });
     assert.equal(full.reading.choices.length, 8);
-    assert.deepEqual(full.reading.choices.slice(0, 2).map((c) => c.id), [IPHONE, AWATCH]);
+    assert.deepEqual(full.reading.choices.slice(0, 3).map((c) => c.id), [ALL, IPHONE, AWATCH]);
 
     const bad = await readTile({ ...fake({ list: listing(), devices: devlist(iphone), devShot: new RunFailed("exited with 1: device locked") }), dataDir });
     assert.equal(bad.reading.note, "The device's screen could not be read (devicectl: exited with 1: device locked).");
@@ -369,4 +378,45 @@ test("shutdown never touches a real device: shown, picked or set, it says so and
   assert.equal(r.message, "Shut down iPhone 18 Pro · iOS 27.0.");
   r = await shutdownShown({ ...fake({ list: listing(), devices: devlist(iphone) }) });
   assert.equal(r.message, "No Xcode simulator is booted, so there is nothing to shut down.");
+});
+
+test("All at once: every screen in one grid picture, devices first; a failed one is named; the pick survives one device; never shut down", async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), "xs-all-"));
+  try {
+    const f = fake({ list: listing(phone, watch), devices: devlist(iphone) });
+    const r = await readTile({ ...f, dataDir, picked: ALL, now: 9 });
+    assert.equal(r.reading.chosen, ALL);
+    assert.equal(r.reading.choices[0].id, ALL);
+    assert.deepEqual(r.reading.lines, [{ text: "3 screens, in the order of the chips" }]);
+    assert.equal(r.reading.frame.mime, "image/jpeg");
+    assert.equal(r.reading.frame.capturedAt, 9);
+    assert.deepEqual(r.shown, { all: true });
+    assert.equal(r.pickGone, false);
+    assert.equal(r.status.text, "Showing 3 screens at once.");
+    // One screenshot each: the device through devicectl, the simulators through simctl, in the chips' order.
+    const shots = f.calls.filter((c) => c[3] === "capture" || c[2] === "io").map((c) => (c[3] === "capture" ? c[7] : c[3]));
+    assert.deepEqual(shots, [IPHONE, WATCH, PHONE]);
+    assert.deepEqual(readdirSync(dataDir), [], "the reading's folder is removed");
+
+    const half = await readTile({ ...fake({ list: listing(phone, watch), shot: new RunFailed("exited with 1") , devices: devlist(iphone) }), dataDir, picked: ALL });
+    assert.ok(half.reading.frame, "the one device still shows");
+    assert.deepEqual(half.reading.lines[1], { text: "Not read: Apple Watch Series 12 (46mm), iPhone 18 Pro", tone: "warn" });
+    const none = await readTile({ ...fake({ list: listing(phone, watch), shot: new RunFailed("exited with 1") }), dataDir, picked: ALL });
+    assert.equal(none.reading.note, "None of the screens could be read.");
+
+    // One left: shown alone, and the pick waits for a second one.
+    const one = await readTile({ ...fake({ list: listing(phone) }), dataDir, picked: ALL });
+    assert.equal(one.pickGone, false);
+    assert.equal(one.reading.choices, undefined);
+    assert.deepEqual(one.shown, { udid: PHONE, name: "iPhone 18 Pro" });
+
+    const g = fake({ list: listing(phone, watch) });
+    const off = await shutdownShown({ ...g, shown: { all: true } });
+    assert.equal(off.ok, false);
+    assert.match(off.message, /all screens at once/);
+    assert.ok(!g.calls.some((c) => c.includes("shutdown")));
+
+    savePick(dataDir, ALL);
+    assert.equal(loadPick(dataDir), ALL);
+  } finally { rmSync(dataDir, { recursive: true, force: true }); }
 });

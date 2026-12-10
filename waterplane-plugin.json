@@ -3,11 +3,11 @@
   "name": "Xcode simulator",
   "version": "1.0.0",
   "apiVersion": "2.13",
-  "description": "A picture tile on a repo's card on Home, switched on per repo, showing a booted iPhone, iPad or Apple Watch simulator's screen, read through xcrun simctl (its own screenshot of that one simulator), or the screen of a real iPhone or Watch Xcode is connected to (the devices in its Device Hub), read through xcrun devicectl (the device's own screenshot), with its name, runtime, how long it has been booted and which session uses it. It never sends input and never boots a simulator; one button: shut down the simulator shown (never a real device). When there are several, a row on the tile picks which one it shows, real devices first.",
+  "description": "A picture tile on a repo's card on Home, switched on per repo, showing a booted iPhone, iPad or Apple Watch simulator's screen, read through xcrun simctl (its own screenshot of that one simulator), or the screen of a real iPhone or Watch Xcode is connected to (the devices in its Device Hub), read through xcrun devicectl (the device's own screenshot), with its name, runtime, how long it has been booted and which session uses it. It never sends input and never boots a simulator; one button: shut down the simulator shown (never a real device). When there are several, a row on the tile picks which one it shows, real devices first, or All at once: every screen in one grid picture, which the history slider then moves through time together.",
   "summary": "Shows a booted Xcode simulator's screen as a tile on a repo's card, with a shut-down button.",
   "places": [
     "Repo card on Home: a tile with the simulator screen and a few facts",
-    "The tile, with several simulators or devices: tap one to show it",
+    "The tile, with several simulators or devices: tap one to show it, or All at once for a grid of every screen",
     "The enlarged picture and Settings: one button, shut down this simulator",
     "Repo ⋯ › set up this repo › Simulators: show it on that repo's card",
     "Settings: the xcrun program and which simulator to show"

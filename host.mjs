@@ -9,7 +9,7 @@
  *
  * @typedef {import("../usmc/packages/shared/dist/plugin.js").HostPluginApi} HostPluginApi
  */
-import { isDeviceId, loadPick, makeRun, readTile, savePick, shutdownShown, sweepFrames } from "./simulator.mjs";
+import { isPickId, loadPick, makeRun, readTile, savePick, shutdownShown, sweepFrames } from "./simulator.mjs";
 
 /** @param {HostPluginApi} api @param {{run?: Function, exists?: Function, readFile?: Function, platform?: string}} [opts] test seams */
 export function activate(api, opts = {}) {
@@ -41,7 +41,7 @@ export function activate(api, opts = {}) {
     },
     // Only a person's tap on the tile reaches this, with an id the last reading offered.
     choose: async (id) => {
-      if (!isDeviceId(id)) throw new Error(`${String(id)} is not a simulator or device`);
+      if (!isPickId(id)) throw new Error(`${String(id)} is not a simulator or device`);
       picked = id;
       savePick(api.dataDir, id);
     },

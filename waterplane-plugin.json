@@ -7,7 +7,7 @@
   "summary": "Shows a booted Xcode simulator's screen as a tile on a repo's card, with a shut-down button.",
   "places": [
     "Repo card on Home: a tile with the simulator screen and a few facts",
-    "The tile, with several simulators or devices: tap one to show it, or All at once for a grid of every screen",
+    "The tile: tap a simulator or device to show it, or All at once for a grid",
     "The enlarged picture and Settings: one button, shut down this simulator",
     "Repo ⋯ › set up this repo › Simulators: show it on that repo's card",
     "Settings: the xcrun program and which simulator to show"

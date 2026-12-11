@@ -387,7 +387,7 @@ test("All at once: every screen in one grid picture, devices first; a failed one
     const r = await readTile({ ...f, dataDir, picked: ALL, now: 9 });
     assert.equal(r.reading.chosen, ALL);
     assert.equal(r.reading.choices[0].id, ALL);
-    assert.deepEqual(r.reading.lines, [{ text: "3 screens, in the order of the chips" }]);
+    assert.deepEqual(r.reading.lines, [{ text: "3 screens, each named under it" }]);
     assert.equal(r.reading.frame.mime, "image/jpeg");
     assert.equal(r.reading.frame.capturedAt, 9);
     assert.deepEqual(r.shown, { all: true });

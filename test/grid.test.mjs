@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { BACKGROUND, composeGrid, GAP, gridShape, MISSING, parseBmp, writeBmp } from "../grid.mjs";
+import { BACKGROUND, composeGrid, GAP, GLYPH_H, gridShape, INK, labelText, MISSING, parseBmp, writeBmp } from "../grid.mjs";
 
 const img = (w, h, rgb) => ({ w, h, rgb: Buffer.alloc(w * h * 3).fill(0).map((_, i) => rgb[i % 3]) });
 const px = (g, x, y) => [...g.rgb.subarray((y * g.w + x) * 3, (y * g.w + x) * 3 + 3)];
@@ -33,4 +33,18 @@ test("compose: cells as large as the largest, each centred, gaps in the backgrou
   assert.deepEqual(px(g, c3[0], c3[1]), MISSING);
   assert.equal(composeGrid([null, null]), null);
   assert.equal(composeGrid([]), null);
+});
+
+test("labels: plain ASCII, cut to fit with ..; drawn in the strip under each cell, also under a grey one", () => {
+  assert.equal(labelText("Johannes’s iPhone", 40), "Johannes's iPhone");
+  assert.equal(labelText("Apple Watch Series 12 (46mm)", 10), "Apple Wa..");
+  assert.equal(labelText("Ünïcode ⌚", 20), "Unicode ?");
+  const g = composeGrid([img(30, 4, [255, 0, 0]), null], ["AB", "C"]);
+  const ch = 4 + GLYPH_H + 8;
+  const { cols } = gridShape(2, 30, ch);
+  assert.equal(g.h, Math.ceil(2 / cols) * ch + (Math.ceil(2 / cols) + 1) * GAP);
+  const inkUnder = (cx, cy) => { const out = []; for (let y = cy + 4; y < cy + ch; y++) for (let x = cx; x < cx + 30; x++) out.push(px(g, x, y).join()); return out.includes(INK.join()); };
+  const second = cols > 1 ? [GAP + 30 + GAP, GAP] : [GAP, GAP + ch + GAP];
+  assert.ok(inkUnder(GAP, GAP) && inkUnder(...second), "a name under each cell");
+  assert.deepEqual(px(g, second[0], second[1]), MISSING);
 });

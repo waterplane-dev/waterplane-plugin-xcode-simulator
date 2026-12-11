@@ -400,7 +400,7 @@ async function shootAll({ xcrun, devs, dataDir, run, readFile, now }) {
     dir = mkdtempSync(join(dataDir, "frame-"));
     const side = devs.length > 4 ? 400 : 600;
     const cells = await Promise.all(devs.map((dev, k) => shootCell({ xcrun, dev, dir, k, run, readFile, side })));
-    const grid = composeGrid(cells.map((c) => c.img ?? null));
+    const grid = composeGrid(cells.map((c) => c.img ?? null), devs.map((d) => d.name));
     if (!grid) return { note: "None of the screens could be read." };
     const bmpP = join(dir, "grid.bmp"), jpgP = join(dir, "grid.jpg");
     writeFileSync(bmpP, writeBmp(grid));
@@ -447,7 +447,7 @@ export async function readTile({ settings = {}, dataDir, picked = null, run: pla
   if (choices && picked === ALL) {
     const devs = ordered.slice(0, GRID_MAX);
     const { frame = null, note, failed = [] } = await shootAll({ xcrun, devs, dataDir, run, readFile, now });
-    const lines = [{ text: `${devs.length} screens, in the order of the chips${ordered.length > devs.length ? ` (the first ${devs.length} of ${ordered.length})` : ""}` }];
+    const lines = [{ text: `${devs.length} screens, each named under it${ordered.length > devs.length ? ` (the first ${devs.length} of ${ordered.length})` : ""}` }];
     if (failed.length) lines.push({ text: `Not read: ${failed.join(", ")}`, tone: "warn" });
     const out = { lines, frame, choices, chosen: ALL };
     if (note) out.note = note;

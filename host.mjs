@@ -9,7 +9,7 @@
  *
  * @typedef {import("../usmc/packages/shared/dist/plugin.js").HostPluginApi} HostPluginApi
  */
-import { isPickId, loadPick, makeRun, readTile, savePick, shutdownShown, sweepFrames } from "./simulator.mjs";
+import { ALL, CHOOSE, DONE, isChipId, isPickId, loadExcluded, loadPick, makeRun, MORE, readTile, saveExcluded, savePick, shutdownShown, sweepFrames, TICK } from "./simulator.mjs";
 
 /** @param {HostPluginApi} api @param {{run?: Function, exists?: Function, readFile?: Function, platform?: string}} [opts] test seams */
 export function activate(api, opts = {}) {
@@ -21,6 +21,10 @@ export function activate(api, opts = {}) {
   let lastStatus = "";
   // The simulator picked on the tile (plugin API 2.14 `choose`): in memory and in this plugin's own folder.
   let picked = loadPick(api.dataDir);
+  // The chip row's state: "show" or "choose" (ticking screens for All at once), the page of devices shown,
+  // and the screens left out of All at once (kept in this plugin's folder).
+  let mode = "show", page = 0;
+  let excluded = loadExcluded(api.dataDir);
   // The simulator the last reading showed: what "Shut down this simulator" acts on. Undefined = no reading
   // yet in this run, null = the last reading showed none.
   let shown;
@@ -32,7 +36,8 @@ export function activate(api, opts = {}) {
     title: "Xcode simulator",
     actions: ["shutdown"],
     read: async () => {
-      const r = await readTile({ settings: api.settings(), dataDir: api.dataDir, picked, run, ...deps });
+      const r = await readTile({ settings: api.settings(), dataDir: api.dataDir, picked, mode, page, excluded, run, ...deps });
+      page = r.page ?? 0;
       if (r.pickGone) { picked = null; savePick(api.dataDir, null); }
       shown = r.shown;
       const key = `${r.status.tone}|${r.status.text}`;
@@ -41,7 +46,18 @@ export function activate(api, opts = {}) {
     },
     // Only a person's tap on the tile reaches this, with an id the last reading offered.
     choose: async (id) => {
+      if (!isChipId(id)) throw new Error(`${String(id)} is not a simulator or device`);
+      if (id === MORE) { page += 1; return; }
+      if (id === CHOOSE) { mode = "choose"; return; }
+      if (id === DONE) { mode = "show"; picked = ALL; savePick(api.dataDir, ALL); return; }
+      if (id.startsWith(TICK)) {
+        const u = id.slice(TICK.length);
+        excluded = excluded.includes(u) ? excluded.filter((x) => x !== u) : [...excluded, u];
+        saveExcluded(api.dataDir, excluded);
+        return;
+      }
       if (!isPickId(id)) throw new Error(`${String(id)} is not a simulator or device`);
+      mode = "show";
       picked = id;
       savePick(api.dataDir, id);
     },

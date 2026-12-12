@@ -64,9 +64,63 @@ export function isPickId(id) {
 }
 
 /**
+ * The chip row's own buttons (the core allows 8 chips, fewer than the screens there may be): "More ›" pages
+ * through the devices, "Choose screens" (beside "All at once" while it shows) turns the row into ticks that
+ * say which screens the grid shows, "Done" turns it back, and `x:<udid>` ticks one in or out.
+ */
+export const MORE = "more", CHOOSE = "choose", DONE = "done", TICK = "x:";
+
+/** Whether `id` is a chip the tile could offer at all. */
+export function isChipId(id) {
+  return isPickId(id) || id === MORE || id === CHOOSE || id === DONE || (typeof id === "string" && id.startsWith(TICK) && isDeviceId(id.slice(TICK.length)));
+}
+
+/**
+ * The chip row, from the screens in chip order (`ordered`: devices first, then simulators). `mode` "show"
+ * (pick one, or "All at once") or "choose" (tick screens for the grid); `page` the page of devices when they
+ * do not all fit; `excluded` the UDIDs left out of the grid. Returns { choices, page } with the page clamped.
+ */
+export function chipRow({ ordered, picked = null, mode = "show", page = 0, excluded = [] }) {
+  const fixed = mode === "choose" ? [{ id: DONE, label: "Done" }]
+    : [{ id: ALL, label: ALL_LABEL }, ...(picked === ALL ? [{ id: CHOOSE, label: "Choose screens" }] : [])];
+  const dup = (d) => ordered.filter((o) => o.name === d.name).length > 1;
+  const nameOf = (d) => (dup(d) ? titleOf(d) : d.name);
+  const chip = mode === "choose"
+    ? (d) => ({ id: TICK + d.udid, label: `${excluded.includes(d.udid) ? "○" : "✓"} ${nameOf(d)}` })
+    : (d) => ({ id: d.udid, label: nameOf(d) });
+  const room = CHOICES_MAX - fixed.length;
+  if (ordered.length <= room) return { choices: [...fixed, ...ordered.map(chip)], page: 0 };
+  const per = room - 1, pages = Math.ceil(ordered.length / per);
+  const at = ((page % pages) + pages) % pages;
+  const shown = ordered.slice(at * per, at * per + per);
+  return { choices: [...fixed, ...shown.map(chip), { id: MORE, label: `More › ${at + 1}/${pages}` }], page: at };
+}
+
+const EXCLUDED_FILE = "excluded.json";
+
+/** The UDIDs left out of "All at once", from the plugin's own folder; [] when none or unreadable. */
+export function loadExcluded(dataDir, readFile = readFileSync) {
+  if (!dataDir) return [];
+  try {
+    const v = JSON.parse(String(readFile(join(dataDir, EXCLUDED_FILE), "utf8")))?.udids;
+    return Array.isArray(v) ? v.filter(isDeviceId) : [];
+  } catch { return []; }
+}
+
+/** Keep the UDIDs left out of "All at once", so they survive a restart. Best effort. */
+export function saveExcluded(dataDir, udids) {
+  if (!dataDir) return;
+  try {
+    mkdirSync(dataDir, { recursive: true });
+    writeFileSync(join(dataDir, EXCLUDED_FILE), JSON.stringify({ udids }));
+  } catch { /* the in-memory list still holds */ }
+}
+
+/**
  * The real devices Xcode is connected to, from `xcrun devicectl list devices -q -j -`: [{ udid, name, runtime,
- * model, physical: true }], in devicectl's order. Simulators (devicectl lists them too) and devices that are
- * paired but not connected are not rows. Reads the `properties` dictionary, falling back to the deprecated
+ * model, physical: true, asleep? }], in devicectl's order. Simulators (devicectl lists them too) are not rows.
+ * A paired device that is not connected now (a Watch whose link sleeps; Device Hub still lists it) is a row
+ * with `asleep: true`: it gets a chip but no screenshot, which would hang for 18 s and fail. Reads the `properties` dictionary, falling back to the deprecated
  * fields. Null when the text is not that JSON.
  */
 export function parseDevices(text) {
@@ -80,12 +134,13 @@ export function parseDevices(text) {
     const hw = { ...(d?.hardwareProperties ?? {}), ...(p.hardware ?? {}) };
     const udid = String(hw.udid ?? "").toUpperCase();
     const state = p.connection?.state ?? d?.connectionProperties?.tunnelState;
-    if (hw.reality !== "physical" || state !== "connected" || !DEVICE_UDID_RE.test(udid)) continue;
+    const paired = (p.connection?.pairingState ?? d?.connectionProperties?.pairingState) === "paired";
+    if (hw.reality !== "physical" || !DEVICE_UDID_RE.test(udid) || (state !== "connected" && !paired)) continue;
     const name = String(p.state?.name ?? d?.deviceProperties?.name ?? "").trim() || udid;
     const version = p.software?.osVersionNumber?.stringValue ?? d?.deviceProperties?.osVersionNumber;
     const os = hw.deviceType === "iPad" && hw.platform === "iOS" ? "iPadOS" : hw.platform;
     const runtime = os && typeof version === "string" && /^\d+(?:\.\d+)*$/.test(version) ? `${os} ${version}` : (os ?? null);
-    out.push({ udid, name, runtime, model: typeof hw.marketingName === "string" ? hw.marketingName : null, physical: true });
+    out.push({ udid, name, runtime, model: typeof hw.marketingName === "string" ? hw.marketingName : null, physical: true, ...(state === "connected" ? {} : { asleep: true }) });
   }
   return out;
 }
@@ -424,7 +479,7 @@ async function shootAll({ xcrun, devs, dataDir, run, readFile, now }) {
  * it (forget it). `shown` is the simulator the reading shows ({ udid, name }), or null: what the shut-down
  * button acts on. Ordinary states (no Xcode, nothing booted) answer with a note, never throw. Never boots.
  */
-export async function readTile({ settings = {}, dataDir, picked = null, run: plainRun = makeRun(), tick = Date.now, exists = existsSync, readFile = readFileSync, platform = process.platform, now = Date.now(), ownPid = process.pid } = {}) {
+export async function readTile({ settings = {}, dataDir, picked = null, mode = "show", page = 0, excluded = [], run: plainRun = makeRun(), tick = Date.now, exists = existsSync, readFile = readFileSync, platform = process.platform, now = Date.now(), ownPid = process.pid } = {}) {
   const run = withDeadline(plainRun, READ_BUDGET_MS, tick);
   const list = await listBooted({ settings, run, exists, platform });
   if (list.failed) {
@@ -437,25 +492,34 @@ export async function readTile({ settings = {}, dataDir, picked = null, run: pla
   const pickGone = !!picked && picked !== ALL && !udids.includes(picked);
   const wanted = String(settings.udid ?? "").trim().toUpperCase();
   const udid = pickUdid({ udids, picked: pickGone || picked === ALL ? null : picked, wanted });
-  // A chip per connected device and booted simulator, by name, the devices first so a row full of simulators
-  // never hides them; two with one name (iOS 26 and 27) also say their runtime.
-  // "All at once" goes first and takes one of the chips.
-  const ordered = [...booted.filter((d) => d.physical), ...booted.filter((d) => !d.physical)];
-  const offered = ordered.slice(0, CHOICES_MAX - 1);
-  const dup = (d) => ordered.filter((o) => o.name === d.name).length > 1;
-  const choices = booted.length >= 2 ? [{ id: ALL, label: ALL_LABEL }, ...offered.map((d) => ({ id: d.udid, label: dup(d) ? titleOf(d) : d.name }))] : null;
-  if (choices && picked === ALL) {
-    const devs = ordered.slice(0, GRID_MAX);
-    const { frame = null, note, failed = [] } = await shootAll({ xcrun, devs, dataDir, run, readFile, now });
-    const lines = [{ text: `${devs.length} screens, each named under it${ordered.length > devs.length ? ` (the first ${devs.length} of ${ordered.length})` : ""}` }];
+  // A chip per device and booted simulator, by name, the devices next to each other first (a paired Watch
+  // too while its link sleeps); two with one name (iOS 26 and 27) also say their runtime. "All at once" goes
+  // first; when they do not all fit, "More ›" pages through them. Ticking screens ("Choose screens") shows
+  // the grid of the ticked ones meanwhile.
+  const ordered = [...booted.filter((d) => d.physical && !d.asleep), ...booted.filter((d) => d.asleep), ...booted.filter((d) => !d.physical)];
+  const grid = picked === ALL || mode === "choose";
+  const row = booted.length >= 2 ? chipRow({ ordered, picked: grid ? ALL : picked, mode, page, excluded }) : null;
+  const choices = row?.choices ?? null;
+  if (choices && grid) {
+    const wantedIn = ordered.filter((d) => !excluded.includes(d.udid));
+    const asleep = wantedIn.filter((d) => d.asleep).map((d) => d.name);
+    const awake = wantedIn.filter((d) => !d.asleep);
+    const devs = awake.slice(0, GRID_MAX);
+    const lines = [];
+    if (mode === "choose") lines.push({ text: "Tap a screen to tick it in (✓) or out (○) of All at once, then Done." });
+    let frame = null, note = null, failed = [];
+    if (devs.length) ({ frame = null, note = null, failed = [] } = await shootAll({ xcrun, devs, dataDir, run, readFile, now }));
+    else note = "No screen is ticked for All at once: tap Choose screens and tick some.";
+    if (devs.length) lines.push({ text: `${devs.length} screens, each named under it${awake.length > devs.length ? ` (the first ${devs.length} of ${awake.length})` : ""}${excluded.length ? `; ${ordered.length - wantedIn.length} left out` : ""}` });
+    if (asleep.length) lines.push({ text: `Not connected now: ${asleep.join(", ")}`, tone: "warn" });
     if (failed.length) lines.push({ text: `Not read: ${failed.join(", ")}`, tone: "warn" });
-    const out = { lines, frame, choices, chosen: ALL };
+    const out = { lines, frame, choices, ...(mode === "choose" ? {} : { chosen: ALL }) };
     if (note) out.note = note;
-    return { reading: out, status: note ? { tone: "warn", text: note } : { tone: "ok", text: `Showing ${devs.length} screens at once.` }, pickGone: false, shown: { all: true } };
+    return { reading: out, status: note ? { tone: "warn", text: note } : { tone: "ok", text: `Showing ${devs.length} screens at once.` }, pickGone: false, shown: { all: true }, page: row.page };
   }
   if (!udid) {
     const note = wanted ? `${wanted} is not booted or connected.` : "No Xcode simulator is booted and no device is connected.";
-    return { reading: { lines: [], frame: null, note, ...(choices ? { choices } : {}) }, status: { tone: "ok", text: note }, pickGone, shown: null };
+    return { reading: { lines: [], frame: null, note, ...(choices ? { choices } : {}) }, status: { tone: "ok", text: note }, pickGone, shown: null, page: row?.page ?? 0 };
   }
   const dev = booted.find((d) => d.udid === udid);
   const lines = [];
@@ -463,6 +527,12 @@ export async function readTile({ settings = {}, dataDir, picked = null, run: pla
   const head = choices ? dev.runtime : titleOf(dev);
   if (head) lines.push({ text: head });
   if (dev.physical) lines.push({ text: dev.model ? `${dev.model} · real device` : "Real device" });
+  const shownAs = { udid, name: dev.name, physical: true };
+  if (dev.asleep) {
+    // Its link sleeps: a screenshot would hang 18 s and fail. Device Hub reconnects it on demand.
+    const note = `${dev.name} is paired but not connected right now: wake it, or open it in Xcode's Device Hub, then refresh.`;
+    return { reading: { lines, frame: null, note, ...(choices ? { choices, chosen: udid } : {}) }, status: { tone: "warn", text: note }, pickGone, shown: shownAs, page: row?.page ?? 0 };
+  }
   const rows = await readPs(run);
   const running = formatRunning(bootedSeconds(rows, udid));
   if (running) lines.push({ text: running });
@@ -472,7 +542,7 @@ export async function readTile({ settings = {}, dataDir, picked = null, run: pla
   if (note) out.note = note;
   if (choices) { out.choices = choices; out.chosen = udid; }
   if (users.length) out.users = users;
-  return { reading: out, status: note ? { tone: "warn", text: note } : { tone: "ok", text: `Showing ${titleOf(dev)}.` }, pickGone, shown: { udid, name: dev.name, ...(dev.physical ? { physical: true } : {}) } };
+  return { reading: out, status: note ? { tone: "warn", text: note } : { tone: "ok", text: `Showing ${titleOf(dev)}.` }, pickGone, shown: dev.physical ? shownAs : { udid, name: dev.name }, page: row?.page ?? 0 };
 }
 
 /**

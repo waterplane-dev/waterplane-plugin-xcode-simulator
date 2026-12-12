@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   bootedSeconds, deviceUsers, failure, formatRunning, isDeviceId, isUdid, listBooted, loadPick, makeRun, parseBooted, parseDevices, parseEtime, parsePs,
-  ALL, pickUdid, readTile, resolveXcrun, RunFailed, runtimeName, savePick, shutdownShown, sweepFrames, USERS_MAX,
+  ALL, chipRow, CHOOSE, DONE, isChipId, loadExcluded, MORE, saveExcluded, TICK, pickUdid, readTile, resolveXcrun, RunFailed, runtimeName, savePick, shutdownShown, sweepFrames, USERS_MAX,
 } from "../simulator.mjs";
 
 const PHONE = "E9E71011-1D86-4E5E-AB59-FA01C0C4E4A8";
@@ -418,5 +418,72 @@ test("All at once: every screen in one grid picture, devices first; a failed one
 
     savePick(dataDir, ALL);
     assert.equal(loadPick(dataDir), ALL);
+  } finally { rmSync(dataDir, { recursive: true, force: true }); }
+});
+
+test("chip row: everything fits in 8, else 'More ›' pages through the devices; All at once adds Choose screens; choose mode ticks", () => {
+  const devs = Array.from({ length: 12 }, (_, i) => ({ udid: PHONE.slice(0, -2) + String(i).padStart(2, "0"), name: `Sim ${i}` }));
+  const few = chipRow({ ordered: devs.slice(0, 7) });
+  assert.deepEqual(few.choices.map((c) => c.id), [ALL, ...devs.slice(0, 7).map((d) => d.udid)]);
+  const p0 = chipRow({ ordered: devs });
+  assert.equal(p0.choices.length, 8);
+  assert.deepEqual(p0.choices.at(-1), { id: MORE, label: "More › 1/2" });
+  const p1 = chipRow({ ordered: devs, page: 1 });
+  assert.deepEqual(p1.choices.slice(1, -1).map((c) => c.label), ["Sim 6", "Sim 7", "Sim 8", "Sim 9", "Sim 10", "Sim 11"]);
+  assert.equal(chipRow({ ordered: devs, page: 2 }).page, 0, "past the last page wraps to the first");
+  const all = chipRow({ ordered: devs, picked: ALL });
+  assert.deepEqual(all.choices.slice(0, 2).map((c) => c.id), [ALL, CHOOSE]);
+  assert.equal(all.choices.at(-1).label, "More › 1/3");
+  const ticks = chipRow({ ordered: devs.slice(0, 3), mode: "choose", excluded: [devs[1].udid] });
+  assert.deepEqual(ticks.choices, [
+    { id: DONE, label: "Done" },
+    { id: TICK + devs[0].udid, label: "✓ Sim 0" }, { id: TICK + devs[1].udid, label: "○ Sim 1" }, { id: TICK + devs[2].udid, label: "✓ Sim 2" },
+  ]);
+  for (const id of [ALL, MORE, CHOOSE, DONE, TICK + PHONE, TICK + IPHONE, PHONE]) assert.ok(isChipId(id), id);
+  for (const id of ["x:booted", "x:", "nope", TICK + PHONE.toLowerCase()]) assert.ok(!isChipId(id), id);
+  const dir = mkdtempSync(join(tmpdir(), "xs-ex-"));
+  try {
+    assert.deepEqual(loadExcluded(dir), []);
+    saveExcluded(dir, [PHONE, "junk"]);
+    assert.deepEqual(loadExcluded(dir), [PHONE]);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("All at once shows only the ticked screens; choose mode shows that grid with ticks and a hint", async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), "xs-ex-"));
+  try {
+    const f = fake({ list: listing(phone, watch), devices: devlist(iphone) });
+    const r = await readTile({ ...f, dataDir, picked: ALL, excluded: [WATCH] });
+    const shots = f.calls.filter((c) => c[3] === "capture" || c[2] === "io").map((c) => (c[3] === "capture" ? c[7] : c[3]));
+    assert.deepEqual(shots, [IPHONE, PHONE]);
+    assert.deepEqual(r.reading.lines, [{ text: "2 screens, each named under it; 1 left out" }]);
+    const c = await readTile({ ...fake({ list: listing(phone, watch), devices: devlist(iphone) }), dataDir, picked: PHONE, mode: "choose", excluded: [WATCH] });
+    assert.equal(c.reading.choices[0].id, DONE);
+    assert.equal(c.reading.chosen, undefined);
+    assert.ok(c.reading.choices.some((x) => x.label === "○ Apple Watch Series 12 (46mm)"));
+    assert.match(c.reading.lines[0].text, /^Tap a screen to tick it in/);
+    const none = await readTile({ ...fake({ list: listing(phone, watch) }), dataDir, picked: ALL, excluded: [WATCH, PHONE] });
+    assert.match(none.reading.note, /^No screen is ticked/);
+    assert.equal(none.reading.frame, null);
+  } finally { rmSync(dataDir, { recursive: true, force: true }); }
+});
+
+test("a paired Watch whose link sleeps: a chip next to the iPhone, a note instead of a screenshot, left out of the grid's shots", async () => {
+  const sleepy = real(AWATCH, "Johannes’s Apple Watch", "watchOS", "appleWatch", "Apple Watch Series 10", { state: "disconnected" });
+  sleepy.properties.connection.pairingState = "paired";
+  const unpaired = real("00008101-000A1B2C3D4E5F60", "Old iPhone", "iOS", "iPhone", "iPhone 12", { state: "disconnected" });
+  assert.deepEqual(parseDevices(devlist(sleepy, unpaired)).map((d) => [d.name, d.asleep]), [["Johannes’s Apple Watch", true]]);
+  const dataDir = mkdtempSync(join(tmpdir(), "xs-sleep-"));
+  try {
+    const f = fake({ list: listing(phone), devices: devlist(sleepy, iphone) });
+    const r = await readTile({ ...f, dataDir, picked: AWATCH });
+    assert.deepEqual(r.reading.choices.slice(1, 3).map((c) => c.id), [IPHONE, AWATCH]);
+    assert.match(r.reading.note, /paired but not connected right now/);
+    assert.equal(r.reading.frame, null);
+    assert.ok(!f.calls.some((c) => c[3] === "capture"), "no screenshot of a sleeping device");
+    const g = fake({ list: listing(phone), devices: devlist(sleepy, iphone) });
+    const all = await readTile({ ...g, dataDir, picked: ALL });
+    assert.ok(all.reading.lines.some((l) => l.text === "Not connected now: Johannes’s Apple Watch"));
+    assert.ok(!g.calls.some((c) => c[3] === "capture" && c[7] === AWATCH));
   } finally { rmSync(dataDir, { recursive: true, force: true }); }
 });

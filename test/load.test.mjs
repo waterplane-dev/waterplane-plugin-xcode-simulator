@@ -55,5 +55,15 @@ test("activate() registers one tile titled Xcode simulator with the shutdown but
     await assert.rejects(tiles[0].choose("booted"), /is not a simulator/);
     await tiles[0].choose("all");
     assert.deepEqual(JSON.parse(readFileSync(join(dataDir, "chosen.json"), "utf8")), { udid: "all" });
+    // Ticking a screen out of All at once and back in is kept in the plugin's folder; the row's own buttons pick nothing.
+    await tiles[0].choose("choose");
+    await tiles[0].choose("x:0ADA406A-A437-420C-B7D5-BEC666E75CBC");
+    assert.deepEqual(JSON.parse(readFileSync(join(dataDir, "excluded.json"), "utf8")), { udids: ["0ADA406A-A437-420C-B7D5-BEC666E75CBC"] });
+    await tiles[0].choose("more");
+    await tiles[0].choose("done");
+    assert.deepEqual(JSON.parse(readFileSync(join(dataDir, "chosen.json"), "utf8")), { udid: "all" });
+    await tiles[0].choose("x:0ADA406A-A437-420C-B7D5-BEC666E75CBC");
+    assert.deepEqual(JSON.parse(readFileSync(join(dataDir, "excluded.json"), "utf8")), { udids: [] });
+    await assert.rejects(tiles[0].choose("x:booted"), /is not a simulator/);
   } finally { rmSync(dataDir, { recursive: true, force: true }); }
 });

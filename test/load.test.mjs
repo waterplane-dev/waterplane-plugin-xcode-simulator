@@ -67,3 +67,25 @@ test("activate() registers one tile titled Xcode simulator with the shutdown but
     await assert.rejects(tiles[0].choose("x:booted"), /is not a simulator/);
   } finally { rmSync(dataDir, { recursive: true, force: true }); }
 });
+
+test("the chip row's ticking ends when the row goes away (fewer than two screens), and comes back as the plain row", async () => {
+  const { activate } = await import(pathToFileURL(join(REPO, "host.mjs")).href);
+  const dataDir = mkdtempSync(join(tmpdir(), "xs-load-"));
+  const A = "E9E71011-1D86-4E5E-AB59-FA01C0C4E4A8", B = "0ADA406A-A437-420C-B7D5-BEC666E75CBC";
+  let booted = [A, B];
+  const run = async (_file, args) => (args[0] === "simctl" && args[1] === "list"
+    ? JSON.stringify({ devices: { "com.apple.CoreSimulator.SimRuntime.iOS-27-0": booted.map((udid, k) => ({ udid, name: `Sim ${k}`, state: "Booted" })) } })
+    : null);
+  try {
+    let tile;
+    activate({ dataDir, settings: () => ({}), setStatus: () => {}, tile: (d) => { tile = d; }, on: () => {} },
+      { run, exists: () => true, platform: "darwin" });
+    await tile.choose("all");
+    await tile.choose("choose");
+    assert.equal((await tile.read()).choices[0].id, "done");
+    booted = [A];
+    assert.equal((await tile.read()).choices, undefined);
+    booted = [A, B];
+    assert.deepEqual((await tile.read()).choices.map((c) => c.id), ["all", "choose", A, B]);
+  } finally { rmSync(dataDir, { recursive: true, force: true }); }
+});

@@ -38,6 +38,8 @@ export function activate(api, opts = {}) {
     read: async () => {
       const r = await readTile({ settings: api.settings(), dataDir: api.dataDir, picked, mode, page, excluded, run, ...deps });
       page = r.page ?? 0;
+      // No row (fewer than two screens): ticking is over; a later row starts as the plain one.
+      if (!r.reading.choices) mode = "show";
       if (r.pickGone) { picked = null; savePick(api.dataDir, null); }
       shown = r.shown;
       const key = `${r.status.tone}|${r.status.text}`;
@@ -48,8 +50,9 @@ export function activate(api, opts = {}) {
     choose: async (id) => {
       if (!isChipId(id)) throw new Error(`${String(id)} is not a simulator or device`);
       if (id === MORE) { page += 1; return; }
-      if (id === CHOOSE) { mode = "choose"; return; }
-      if (id === DONE) { mode = "show"; picked = ALL; savePick(api.dataDir, ALL); return; }
+      // Switching between picking and ticking starts the row at its first page.
+      if (id === CHOOSE) { mode = "choose"; page = 0; return; }
+      if (id === DONE) { mode = "show"; page = 0; picked = ALL; savePick(api.dataDir, ALL); return; }
       if (id.startsWith(TICK)) {
         const u = id.slice(TICK.length);
         excluded = excluded.includes(u) ? excluded.filter((x) => x !== u) : [...excluded, u];

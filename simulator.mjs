@@ -97,23 +97,31 @@ export function chipRow({ ordered, picked = null, mode = "show", page = 0, exclu
 }
 
 const EXCLUDED_FILE = "excluded.json";
+/**
+ * At most this many UDIDs are kept, the latest ticked out last. A UDID is never reused, so a deleted
+ * simulator's would otherwise stay in the file for ever; the oldest go first.
+ */
+export const EXCLUDED_MAX = 64;
+const lastExcluded = (udids) => [...new Set(udids)].slice(-EXCLUDED_MAX);
 
 /** The UDIDs left out of "All at once", from the plugin's own folder; [] when none or unreadable. */
 export function loadExcluded(dataDir, readFile = readFileSync) {
   if (!dataDir) return [];
   try {
     const v = JSON.parse(String(readFile(join(dataDir, EXCLUDED_FILE), "utf8")))?.udids;
-    return Array.isArray(v) ? v.filter(isDeviceId) : [];
+    return Array.isArray(v) ? lastExcluded(v.filter(isDeviceId)) : [];
   } catch { return []; }
 }
 
-/** Keep the UDIDs left out of "All at once", so they survive a restart. Best effort. */
+/** Keep the UDIDs left out of "All at once" (the latest EXCLUDED_MAX), so they survive a restart. Best effort; returns what it keeps. */
 export function saveExcluded(dataDir, udids) {
-  if (!dataDir) return;
+  const kept = lastExcluded(udids.filter(isDeviceId));
+  if (!dataDir) return kept;
   try {
     mkdirSync(dataDir, { recursive: true });
-    writeFileSync(join(dataDir, EXCLUDED_FILE), JSON.stringify({ udids }));
+    writeFileSync(join(dataDir, EXCLUDED_FILE), JSON.stringify({ udids: kept }));
   } catch { /* the in-memory list still holds */ }
+  return kept;
 }
 
 /**

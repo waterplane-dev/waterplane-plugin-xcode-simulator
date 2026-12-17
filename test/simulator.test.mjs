@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   bootedSeconds, deviceUsers, failure, formatRunning, isDeviceId, isUdid, listBooted, loadPick, makeRun, parseBooted, parseDevices, parseEtime, parsePs,
-  ALL, chipRow, CHOOSE, DONE, isChipId, loadExcluded, MORE, saveExcluded, TICK, pickUdid, readTile, resolveXcrun, RunFailed, runtimeName, savePick, shutdownShown, sweepFrames, USERS_MAX,
+  ALL, chipRow, CHOOSE, DONE, isChipId, EXCLUDED_MAX, loadExcluded, MORE, saveExcluded, TICK, pickUdid, readTile, resolveXcrun, RunFailed, runtimeName, savePick, shutdownShown, sweepFrames, USERS_MAX,
 } from "../simulator.mjs";
 
 const PHONE = "E9E71011-1D86-4E5E-AB59-FA01C0C4E4A8";
@@ -446,6 +446,13 @@ test("chip row: everything fits in 8, else 'More ›' pages through the devices;
     assert.deepEqual(loadExcluded(dir), []);
     saveExcluded(dir, [PHONE, "junk"]);
     assert.deepEqual(loadExcluded(dir), [PHONE]);
+    // Deleted simulators' UDIDs (never reused) do not pile up: the latest EXCLUDED_MAX stay, oldest dropped first.
+    const many = Array.from({ length: EXCLUDED_MAX + 5 }, (_, k) => `${String(k).padStart(8, "0")}-0000-4000-8000-000000000000`);
+    const kept = saveExcluded(dir, [...many, many[0]]);
+    assert.equal(kept.length, EXCLUDED_MAX);
+    assert.deepEqual(loadExcluded(dir), kept);
+    assert.equal(kept.at(-1), many.at(-1));
+    assert.ok(!kept.includes(many[0]));
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 

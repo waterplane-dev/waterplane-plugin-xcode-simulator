@@ -55,8 +55,7 @@ export function activate(api, opts = {}) {
       if (id === DONE) { mode = "show"; page = 0; picked = ALL; savePick(api.dataDir, ALL); return; }
       if (id.startsWith(TICK)) {
         const u = id.slice(TICK.length);
-        excluded = excluded.includes(u) ? excluded.filter((x) => x !== u) : [...excluded, u];
-        saveExcluded(api.dataDir, excluded);
+        excluded = saveExcluded(api.dataDir, excluded.includes(u) ? excluded.filter((x) => x !== u) : [...excluded, u]);
         return;
       }
       if (!isPickId(id)) throw new Error(`${String(id)} is not a simulator or device`);

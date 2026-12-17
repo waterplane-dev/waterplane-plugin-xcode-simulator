@@ -5,7 +5,7 @@
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -36,6 +36,16 @@ before(() => {
     "echo 'Apple Watch   00008310-001A30A011EA601E (UDID)   connected   Apple Watch Series 10 (Watch7,3)   physical' ;; esac\n", { mode: 0o755 });
 });
 after(() => { if (root) rmSync(root, { recursive: true, force: true }); });
+
+/** The real (non-test) launcher, compiled once and shared: clang takes seconds per build. */
+let prodBin;
+function prodBinary() {
+  if (prodBin) return prodBin;
+  const out = join(root, "appledev-prod");
+  const b = spawnSync("clang", compileArgs(out), { encoding: "utf8" });
+  assert.equal(b.status, 0, b.stderr);
+  return (prodBin = out);
+}
 
 /** One request through the launcher; opts shape the request dir and file. */
 function ask(args, opts = {}) {
@@ -206,9 +216,7 @@ test("the home and the user name are the account database's, never the environme
     if (/getenv\("(HOME|USER)"\)/.test(line)) assert.ok(inTest, `getenv of HOME or USER outside the test build: ${line}`);
   }
   // the real thing: a forged HOME with its own run dir and a program to run is not obeyed
-  const prod = join(root, "appledev-prod");
-  const b = spawnSync("clang", compileArgs(prod), { encoding: "utf8" });
-  assert.equal(b.status, 0, b.stderr);
+  const prod = prodBinary();
   const fh = join(root, "forged");
   const fdir = join(fh, "Library", "Caches", "appledev", "run", "x");
   mkdirSync(fdir, { recursive: true, mode: 0o700 });
@@ -230,8 +238,7 @@ test("the app is signed with the hardened runtime, and the only entitlements are
   assert.deepEqual(codesignArgs("X", "b", "e.plist").slice(5, 7), ["--entitlements", "e.plist"]);
   const bundle = join(root, "signed", "appledev.app");
   mkdirSync(join(bundle, "Contents", "MacOS"), { recursive: true });
-  const b = spawnSync("clang", compileArgs(join(bundle, "Contents", "MacOS", "appledev")), { encoding: "utf8" });
-  assert.equal(b.status, 0, b.stderr);
+  copyFileSync(prodBinary(), join(bundle, "Contents", "MacOS", "appledev"));
   writeFileSync(join(bundle, "Contents", "Info.plist"), `<?xml version="1.0" encoding="UTF-8"?>
 <plist version="1.0"><dict><key>CFBundleIdentifier</key><string>${BUNDLE_ID}</string>
 <key>CFBundleExecutable</key><string>appledev</string><key>CFBundlePackageType</key><string>APPL</string></dict></plist>`);

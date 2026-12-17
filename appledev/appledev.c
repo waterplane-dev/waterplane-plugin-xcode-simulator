@@ -89,9 +89,10 @@ static int fail(int code, const char *msg) {
 
 /* ---- child processes ---------------------------------------------------- */
 
-static void build_env(void) {
+/* `user` is the account database's login name (the environment's only in the
+ * test build): USER is part of what the caller of `open` chooses. */
+static void build_env(const char *u) {
   snprintf(env_home, sizeof env_home, "HOME=%s", home);
-  const char *u = getenv("USER");
   snprintf(env_user, sizeof env_user, "USER=%s", u && strlen(u) < 100 ? u : "user");
   int n = 0;
   cenv[n++] = env_home;
@@ -500,15 +501,17 @@ static int serve(const char *dir) {
 }
 
 int main(int argc, char **argv) {
-  const char *h;
+  const char *h, *user;
 #ifdef APPLEDEV_TEST
   /* tests only: a scratch home, and where the fake tools live */
   h = getenv("HOME");
+  user = getenv("USER");
   const char *tc = getenv("APPLEDEV_TEST_CACHE");
 #else
   /* never the environment: whoever runs `open` chooses the app's environment */
   struct passwd *pw = getpwuid(getuid());
   h = pw ? pw->pw_dir : 0;
+  user = pw ? pw->pw_name : 0;
 #endif
   if (!h || h[0] != '/' || strlen(h) > PATH_MAX - 64) return fail(71, "no home directory");
   snprintf(home, sizeof home, "%s", h);
@@ -519,7 +522,7 @@ int main(int argc, char **argv) {
 #ifdef APPLEDEV_TEST
   snprintf(fake, sizeof fake, "%s/fake-tool", home);
 #endif
-  build_env();   /* before anything else: nothing inherited reaches a child */
+  build_env(user);   /* before anything else: nothing inherited reaches a child */
 
   /* Until the request dir is accepted there is nowhere trustworthy to answer
    * into; the CLI shim notices an app that never started the request. */

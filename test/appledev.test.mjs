@@ -195,7 +195,7 @@ test("the watch comes from devicectl; no program of the owner's is ever run", { 
     ["fake", "fake", "fake", '"/usr/bin/xcrun"', '"/usr/bin/osascript"', '"/usr/sbin/screencapture"']);
 });
 
-test("the home is the account database's, never the environment's", { skip }, () => {
+test("the home and the user name are the account database's, never the environment's", { skip }, () => {
   const c = readFileSync(src, "utf8");
   assert.match(c, /getpwuid\(getuid\(\)\)/);
   // getenv("HOME") may appear only inside the test build's branch
@@ -203,7 +203,7 @@ test("the home is the account database's, never the environment's", { skip }, ()
   for (const line of c.split("\n")) {
     if (/^#ifdef APPLEDEV_TEST/.test(line)) inTest = true;
     else if (/^#(else|endif)/.test(line)) inTest = false;
-    if (/getenv\("HOME"\)/.test(line)) assert.ok(inTest, `getenv("HOME") outside the test build: ${line}`);
+    if (/getenv\("(HOME|USER)"\)/.test(line)) assert.ok(inTest, `getenv of HOME or USER outside the test build: ${line}`);
   }
   // the real thing: a forged HOME with its own run dir and a program to run is not obeyed
   const prod = join(root, "appledev-prod");

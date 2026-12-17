@@ -10,3 +10,11 @@ node_modules/
 .waterplane-shared
 .claude/skills
 docs/requirements
+
+# secrets never belong in this repo (the signing keychain lives in ~/Library/Application Support/appledev)
+.env
+.env.*
+*.pem
+*.p12
+*.key
+*.keychain-db

@@ -228,6 +228,20 @@ export function bootedSeconds(rows, udid) {
   return hits.length === 1 ? parseEtime(hits[0].etime) : null;
 }
 
+/**
+ * The installed apps running in the simulator, by the process of the app itself (never its widgets), as
+ * "Demo running", or null for none. simctl cannot say which one is in front, so the words do not claim it.
+ */
+export function runningApps(rows, udid) {
+  const names = new Set();
+  for (const r of rows ?? []) {
+    const path = String(r.exe ?? r.cmd ?? "");
+    const m = insideDevice(path, udid) && /\/data\/Containers\/Bundle\/Application\/[^/]+\/([^/]+)\.app\/[^/]+$/.exec(path);
+    if (m) names.add(m[1]);
+  }
+  return names.size ? `${[...names].sort().join(" and ")} running` : null;
+}
+
 /** "Running for 2 h 14 min". */
 export function formatRunning(sec) {
   if (sec == null || !Number.isFinite(sec) || sec < 0) return null;
@@ -523,6 +537,7 @@ export async function readTile({ settings = {}, dataDir, picked = null, mode = "
     if (failed.length) lines.push({ text: `Not read: ${failed.join(", ")}`, tone: "warn" });
     const out = { lines, frame, choices, ...(mode === "choose" ? {} : { chosen: ALL }) };
     if (note) out.note = note;
+    if (frame) out.about = { device: devs.map((d) => d.name).join(", ") };
     return { reading: out, status: note ? { tone: "warn", text: note } : { tone: "ok", text: `Showing ${devs.length} screens at once.` }, pickGone: false, shown: { all: true }, page: row.page };
   }
   if (!udid) {
@@ -550,6 +565,11 @@ export async function readTile({ settings = {}, dataDir, picked = null, mode = "
   if (note) out.note = note;
   if (choices) { out.choices = choices; out.chosen = udid; }
   if (users.length) out.users = users;
+  // What the picture shows (plugin API 2.21), kept with it in the tile's history; an older host ignores it.
+  if (frame) {
+    const app = dev.physical ? null : runningApps(rows, udid);
+    out.about = { ...(app ? { app } : {}), device: [titleOf(dev), dev.physical ? dev.model : null].filter(Boolean).join(" · ") };
+  }
   return { reading: out, status: note ? { tone: "warn", text: note } : { tone: "ok", text: `Showing ${titleOf(dev)}.` }, pickGone, shown: dev.physical ? shownAs : { udid, name: dev.name }, page: row?.page ?? 0 };
 }
 

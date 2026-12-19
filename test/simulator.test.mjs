@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   bootedSeconds, deviceUsers, failure, formatRunning, isDeviceId, isUdid, listBooted, loadPick, makeRun, parseBooted, parseDevices, parseEtime, parsePs,
-  ALL, chipRow, CHOOSE, DONE, isChipId, EXCLUDED_MAX, loadExcluded, MORE, saveExcluded, TICK, pickUdid, readTile, resolveXcrun, RunFailed, runtimeName, savePick, shutdownShown, sweepFrames, USERS_MAX,
+  ALL, chipRow, CHOOSE, DONE, isChipId, EXCLUDED_MAX, loadExcluded, MORE, saveExcluded, TICK, pickUdid, readTile, resolveXcrun, RunFailed, runningApps, runtimeName, savePick, shutdownShown, sweepFrames, USERS_MAX,
 } from "../simulator.mjs";
 
 const PHONE = "E9E71011-1D86-4E5E-AB59-FA01C0C4E4A8";
@@ -83,6 +83,15 @@ const PS_ROWS = [
   { pid: 706, ppid: 90, etime: "00:30", cmd: "xcodebuild test -destination platform=iOS Simulator,name=iPhone 18 Pro Max" },
 ];
 
+test("about: the app that runs in that simulator, never its widgets or another simulator's, said as running", () => {
+  const widget = { pid: 502, ppid: 500, etime: "00:10", cmd: `${DEV(PHONE)}/data/Containers/Bundle/Application/X/Demo.app/PlugIns/W.appex/W` };
+  const spaced = { pid: 503, ppid: 500, etime: "00:10", cmd: "x", exe: `${DEV(PHONE)}/data/Containers/Bundle/Application/Y/My App.app/My App` };
+  assert.equal(runningApps([...PS_ROWS, widget], PHONE), "Demo running");
+  assert.equal(runningApps([...PS_ROWS, spaced], PHONE), "Demo and My App running");
+  assert.equal(runningApps([widget], PHONE), null);
+  assert.equal(runningApps(PS_ROWS, WATCH), null);
+});
+
 test("booted for: the one launchd_sim with the UDID, never a guess", () => {
   assert.equal(bootedSeconds(PS_ROWS, PHONE), 3723);
   assert.equal(bootedSeconds(PS_ROWS, WATCH), 300);
@@ -159,6 +168,7 @@ test("a reading of one booted iPhone: its name and runtime, a JPEG of its own sc
     assert.equal(r.reading.frame.mime, "image/jpeg");
     assert.deepEqual(Buffer.from(r.reading.frame.bytes), JPG);
     assert.equal(r.reading.frame.capturedAt, 7);
+    assert.deepEqual(r.reading.about, { device: "iPhone 18 Pro · iOS 27.0" }, "no installed app runs: none is named");
     assert.equal(r.reading.choices, undefined);
     assert.deepEqual(r.shown, { udid: PHONE, name: "iPhone 18 Pro" });
     assert.deepEqual(readdirSync(dataDir), [], "the per-reading folder is removed");
